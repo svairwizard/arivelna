@@ -1,0 +1,45 @@
+--- a/td/telegram/net/ConnectionCreator.cpp
++++ b/td/telegram/net/ConnectionCreator.cpp
+@@ -626,6 +626,9 @@
+ 
+ void ConnectionCreator::request_raw_connection_by_ip(IPAddress ip_address, mtproto::TransportType transport_type,
+                                                      Promise<unique_ptr<mtproto::RawConnection>> promise) {
++  if (G()->get_option_boolean("xgram_proxy_only")) {
++    return promise.set_error(400, "A proxy is required");
++  }
+   TRY_RESULT_PROMISE(promise, socket_fd, SocketFd::open(ip_address));
+ 
+   auto connection_promise = PromiseCreator::lambda([actor_id = actor_id(this), promise = std::move(promise),
+@@ -826,6 +829,9 @@
+ 
+   Proxy proxy = active_proxy_id_ == 0 ? Proxy() : proxies_[active_proxy_id_].first;
+ 
++  if (G()->get_option_boolean("xgram_proxy_only") && !proxy.use_mtproto_transport_proxy()) {
++    return;
++  }
+   if (proxy.use_proxy() && !proxy_ip_address_.is_valid()) {
+     VLOG(connections) << "Exit client_loop, because there is no valid IP address for proxy: " << proxy_ip_address_;
+     return;
+--- a/td/telegram/ConfigManager.cpp
++++ b/td/telegram/ConfigManager.cpp
+@@ -709,7 +709,7 @@
+   }
+ 
+   void loop() final {
+-    if (close_flag_) {
++    if (close_flag_ || G()->get_option_boolean("xgram_proxy_only")) {
+       return;
+     }
+     if (Session::is_high_loaded()) {
+--- a/td/telegram/OptionManager.cpp
++++ b/td/telegram/OptionManager.cpp
+@@ -791,6 +791,9 @@
+ }
+ 
+ void OptionManager::get_option(const string &name, Promise<td_api::object_ptr<td_api::OptionValue>> &&promise) {
++  if (name == "xgram_proxy_only_enforced") {
++    return promise.set_value(td_api::make_object<td_api::optionValueBoolean>(get_option_boolean("xgram_proxy_only")));
++  }
+   bool is_bot = td_->auth_manager_ != nullptr && td_->auth_manager_->is_authorized() && td_->auth_manager_->is_bot();
+   auto wrap_promise = [this, &promise, &name] {
+     return PromiseCreator::lambda([this, promise = std::move(promise), name](Unit result) mutable {

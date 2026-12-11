@@ -1,0 +1,291 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 71;
+	objects = {
+
+/* Begin PBXContainerItemProxy section */
+		71000000000000000000001C /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 710000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 710000000000000000000004;
+			remoteInfo = Arivelna;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		710000000000000000000005 /* Arivelna.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Arivelna.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		710000000000000000000011 /* BuildSettings.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = BuildSettings.xcconfig; sourceTree = SOURCE_ROOT; };
+		710000000000000000000014 /* ArivelnaTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ArivelnaTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		71000000000000000000001D /* Tests.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Tests.xcconfig; sourceTree = SOURCE_ROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		71000000000000000000000E /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = 710000000000000000000004 /* Arivelna */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		71000000000000000000000D /* App */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (71000000000000000000000E /* PBXFileSystemSynchronizedBuildFileExceptionSet */, ); explicitFileTypes = {}; explicitFolders = (); path = App; sourceTree = "<group>"; };
+		710000000000000000000013 /* Tests */ = {isa = PBXFileSystemSynchronizedRootGroup; explicitFileTypes = {}; explicitFolders = (); path = Tests; sourceTree = "<group>"; };
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		710000000000000000000009 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		710000000000000000000017 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		710000000000000000000002 = {
+			isa = PBXGroup;
+			children = (
+				71000000000000000000000D /* App */,
+				710000000000000000000013 /* Tests */,
+				710000000000000000000011 /* BuildSettings.xcconfig */,
+				710000000000000000000003 /* Products */,
+				AC73D60730CB6CCB006488F0 /* Recovered References */,
+			);
+			sourceTree = "<group>";
+		};
+		710000000000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				710000000000000000000005 /* Arivelna.app */,
+				710000000000000000000014 /* ArivelnaTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		AC73D60730CB6CCB006488F0 /* Recovered References */ = {
+			isa = PBXGroup;
+			children = (
+				71000000000000000000001D /* Tests.xcconfig */,
+			);
+			name = "Recovered References";
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		710000000000000000000004 /* Arivelna */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 710000000000000000000007 /* Build configuration list for PBXNativeTarget "Arivelna" */;
+			buildPhases = (
+				710000000000000000000008 /* Sources */,
+				710000000000000000000009 /* Frameworks */,
+				71000000000000000000000A /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				71000000000000000000000D /* App */,
+			);
+			name = Arivelna;
+			packageProductDependencies = (
+			);
+			productName = Arivelna;
+			productReference = 710000000000000000000005 /* Arivelna.app */;
+			productType = "com.apple.product-type.application";
+		};
+		710000000000000000000012 /* ArivelnaTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 710000000000000000000015 /* Build configuration list for PBXNativeTarget "ArivelnaTests" */;
+			buildPhases = (
+				710000000000000000000016 /* Sources */,
+				710000000000000000000017 /* Frameworks */,
+				710000000000000000000018 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				710000000000000000000019 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				710000000000000000000013 /* Tests */,
+			);
+			name = ArivelnaTests;
+			packageProductDependencies = (
+			);
+			productName = ArivelnaTests;
+			productReference = 710000000000000000000014 /* ArivelnaTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		710000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+			};
+			buildConfigurationList = 710000000000000000000006 /* Build configuration list for PBXProject "Arivelna" */;
+			compatibilityVersion = "Xcode 16.0";
+			developmentRegion = ru;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				ru,
+				Base,
+			);
+			mainGroup = 710000000000000000000002;
+			productRefGroup = 710000000000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				710000000000000000000004 /* Arivelna */,
+				710000000000000000000012 /* ArivelnaTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		71000000000000000000000A /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		710000000000000000000018 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		710000000000000000000008 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		710000000000000000000016 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		710000000000000000000019 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 710000000000000000000004 /* Arivelna */;
+			targetProxy = 71000000000000000000001C /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		71000000000000000000000B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 710000000000000000000011 /* BuildSettings.xcconfig */;
+			buildSettings = {
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		71000000000000000000000C /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 710000000000000000000011 /* BuildSettings.xcconfig */;
+			buildSettings = {
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEPLOYMENT_POSTPROCESSING = YES;
+				STRIP_INSTALLED_PRODUCT = YES;
+				STRIP_STYLE = all;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-Osize";
+			};
+			name = Release;
+		};
+		71000000000000000000000F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+
+				ENABLE_TESTABILITY = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+			};
+			name = Debug;
+		};
+		710000000000000000000010 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+
+			};
+			name = Release;
+		};
+		71000000000000000000001A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 71000000000000000000001D /* Tests.xcconfig */;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+		71000000000000000000001B /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 71000000000000000000001D /* Tests.xcconfig */;
+			buildSettings = {
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		710000000000000000000006 /* Build configuration list for PBXProject "Arivelna" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				71000000000000000000000B /* Debug */,
+				71000000000000000000000C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		710000000000000000000007 /* Build configuration list for PBXNativeTarget "Arivelna" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				71000000000000000000000F /* Debug */,
+				710000000000000000000010 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		710000000000000000000015 /* Build configuration list for PBXNativeTarget "ArivelnaTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				71000000000000000000001A /* Debug */,
+				71000000000000000000001B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 710000000000000000000001 /* Project object */;
+}

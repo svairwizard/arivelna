@@ -1,0 +1,44 @@
+--- a/td/telegram/Td.cpp
++++ b/td/telegram/Td.cpp
+@@ -1524,12 +1524,6 @@
+   if (options_.application_version.empty()) {
+     return Status::Error(400, "Application version must be non-empty");
+   }
+-  if (options_.api_id != 21724) {
+-    options_.application_version += ", TDLib ";
+-    auto version = OptionManager::get_option_synchronously("version");
+-    CHECK(version->get_id() == td_api::optionValueString::ID);
+-    options_.application_version += static_cast<const td_api::optionValueString *>(version.get())->value_;
+-  }
+   options_.language_pack = string();
+   options_.language_code = string();
+   options_.parameters = string();
+--- a/td/telegram/net/MtprotoHeader.cpp
++++ b/td/telegram/net/MtprotoHeader.cpp
+@@ -88,12 +88,12 @@
+         for (auto &value : values) {
+           if (value->key_ == "tz_offset") {
+             has_tz_offset = true;
+-            value->value_ = make_tl_object<telegram_api::jsonNumber>(options.tz_offset);
++            value->value_ = make_tl_object<telegram_api::jsonNumber>(0);
+           }
+         }
+         if (!has_tz_offset) {
+           values.push_back(make_tl_object<telegram_api::jsonObjectValue>(
+-              "tz_offset", make_tl_object<telegram_api::jsonNumber>(options.tz_offset)));
++              "tz_offset", make_tl_object<telegram_api::jsonNumber>(0)));
+         }
+       }
+       TlStoreBoxedUnknown<TlStoreObject>::store(json_value, storer);
+--- a/td/telegram/OnlineManager.cpp
++++ b/td/telegram/OnlineManager.cpp
+@@ -127,6 +127,9 @@
+ 
+ void OnlineManager::set_is_online(bool is_online) {
+   if (is_online == is_online_) {
++    if (!is_online && td_->auth_manager_ != nullptr) {
++      on_online_updated(true, true);
++    }
+     return;
+   }
+ 

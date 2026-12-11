@@ -1,0 +1,1090 @@
+import Foundation
+import Observation
+
+enum ChatConnectionStatus: Equatable {
+    case direct, proxy, legacyProxy, connecting, connectingProxy, offline, proxyUnavailable
+
+    var title: String {
+        switch self {
+        case .direct: "Напрямую"
+        case .proxy: "Через прокси"
+        case .legacyProxy: "Через прежний прокси"
+        case .connecting: "Подключение к Telegram…"
+        case .connectingProxy: "Подключение через прокси…"
+        case .offline: "Нет подключения"
+        case .proxyUnavailable: "Прокси недоступен"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .direct: "shield"
+        case .proxy, .legacyProxy: "checkmark.shield"
+        case .connecting, .connectingProxy: "arrow.trianglehead.clockwise"
+        case .offline, .proxyUnavailable: "exclamationmark.shield"
+        }
+    }
+}
+
+@Observable @MainActor
+final class TelegramAccount: Identifiable {
+    let id: UUID
+    let history: LocalHistory
+    let drafts: LocalDrafts
+    private(set) var settings: AccountSettings
+    private(set) var authorization = "starting"
+    private(set) var authorizationDetail = ""
+    private(set) var connection = ""
+    private(set) var displayName = ""
+    private(set) var myUserID: Int64 = 0
+    private(set) var chats = [Int64: ChatSummary]()
+    private(set) var people = [Int64: TelegramUser]()
+    private(set) var contactIDs = Set<Int64>()
+    private(set) var bio = ""
+    private(set) var activeStories = [Int64: ActiveStories]()
+    private(set) var currentChatID: Int64?
+    private(set) var messages = [ChatMessage]()
+    private(set) var error: String?
+    private(set) var isConnectedForUI = false
+    private(set) var transportReady = false
+    private var didLoadChats = false
+    private var didLoadArchive = false
+    private var didLoadContacts = false
+    private var closeInProgress = false
+    private var eraseOnClose = false
+    private var isRestarting = false
+    private var currentStory: StoryKey?
+    private var offlineTask: Task<Void, Never>?
+    private var sentTypingAt: Date?
+    private var client: Int32?
+    private var proxy: MTProtoProxy?
+    private var legacyProxyEnabled = false
+    private var proxyTimedOut = false
+    @ObservationIgnored private var proxyStatusTask: Task<Void, Never>?
+    private let credentials: TelegramCredentials
+    private let tdFiles: URL
+    private let tdDB: URL
+    private let key: Data
+    private let onErase: (UUID) -> Void
+
+    init(id: UUID, credentials: TelegramCredentials, directory: URL, proxy: MTProtoProxy?, onErase: @escaping (UUID) -> Void) throws {
+        self.id = id
+        self.credentials = credentials
+        self.onErase = onErase
+        self.proxy = proxy
+        let settingsKey = "settings.\(id.uuidString)"
+        var configuration = try LocalVault.get(AccountSettings.self, name: settingsKey) ?? AccountSettings()
+        if configuration.device.updateLegacyClientName() {
+            try LocalVault.save(configuration, name: settingsKey)
+        }
+        guard configuration.device.valid else { throw VaultError.storage }
+        let archiveDirectory = directory.appending(path: "archive")
+        if configuration.archive == nil, !configuration.ghost.retainHistory,
+           FileManager.default.fileExists(atPath: archiveDirectory.appending(path: "history.sealed").path) {
+            configuration.archive = ArchiveSettings(scope: .off, retention: .forever)
+        }
+        settings = configuration
+        key = try LocalVault.accountKey(id, create: !FileManager.default.fileExists(atPath: directory.path))
+        _ = try LocalVault.protectedDirectory(directory)
+        tdDB = try LocalVault.protectedDirectory(directory.appending(path: "session"))
+        tdFiles = try LocalVault.protectedDirectory(directory.appending(path: "media"))
+        history = try LocalHistory(directory: archiveDirectory, key: key, retention: configuration.archiveSettings.retention)
+        drafts = LocalDrafts(file: directory.appending(path: "drafts.sealed"), key: key)
+    }
+
+    var sessionEnded: Bool { settings.sessionEnded == true }
+    var isReady: Bool { !sessionEnded && transportReady && authorization == "authorizationStateReady" }
+    var me: TelegramUser? { people[myUserID] }
+
+    var connectionStatus: ChatConnectionStatus {
+        if sessionEnded { return .offline }
+        if isConnectedForUI && transportReady && !closeInProgress && connection == "connectionStateReady" {
+            if proxy != nil { return .proxy }
+            return legacyProxyEnabled ? .legacyProxy : .direct
+        }
+        if proxy != nil {
+            if proxyTimedOut || (transportReady && connection == "connectionStateWaitingForNetwork") || !isConnectedForUI {
+                return .proxyUnavailable
+            }
+            return .connectingProxy
+        }
+        return isConnectedForUI && connection != "connectionStateWaitingForNetwork" ? .connecting : .offline
+    }
+
+    var archiveSettings: ArchiveSettings { settings.archiveSettings }
+
+    func archives(_ chat: ChatSummary) -> Bool {
+        archiveSettings.includes(chats[chat.id] ?? chat)
+    }
+
+    func changeArchive(_ archive: ArchiveSettings) throws {
+        guard archiveSettings != archive else { return }
+        var update = settings
+        update.archive = archive
+        update.ghost.retainHistory = archive.scope == .all
+        try LocalVault.save(update, name: "settings.\(id.uuidString)")
+        settings = update
+        history.setRetention(archive.retention)
+        if let currentChatID, let chat = chats[currentChatID], archive.includes(chat) {
+            history.ingest(messages, chat: chat)
+        }
+    }
+
+    func setForeground(_ active: Bool) {
+        guard active != isConnectedForUI else { return }
+        isConnectedForUI = active
+        offlineTask?.cancel()
+        offlineTask = nil
+        if active {
+            history.pruneExpired()
+            if client == nil { start() }
+            else {
+                setNetwork(transportReady && !closeInProgress)
+                if isReady {
+                    if me == nil { prepareAuthorizedAccount() }
+                    else if !settings.ghost.hideOnline { setOnline(true) }
+                }
+            }
+        } else {
+            endStory()
+            if isReady && !settings.ghost.hideOnline { setOnline(false) }
+            if isReady && !settings.ghost.hideActions { sendTypingCancel() }
+            setNetwork(false)
+            history.flushPending()
+            drafts.flush()
+        }
+        updateProxyStatusTimer()
+    }
+
+    func changeGhost(_ ghost: GhostSettings) throws {
+        let old = settings.ghost
+        if ghost.hideStories && !old.hideStories { endStory() }
+        if ghost.hideActions && !old.hideActions { sendTypingCancel() }
+        var update = settings
+        update.ghost = ghost
+        try LocalVault.save(update, name: "settings.\(id.uuidString)")
+        settings = update
+        if old.hideOnline != ghost.hideOnline && isReady && isConnectedForUI {
+            setOnline(!ghost.hideOnline)
+        }
+    }
+
+    func changeDevice(_ device: DeviceProfile) throws {
+        guard device.valid else { throw VaultError.storage }
+        guard settings.device != device else { return }
+        var update = settings
+        update.device = device
+        try LocalVault.save(update, name: "settings.\(id.uuidString)")
+        settings = update
+        if client != nil {
+            isRestarting = true
+            close()
+        }
+    }
+
+    func clearError() { error = nil }
+
+    func legacyProxyAddress() async throws -> String? {
+        guard proxy == nil else { return nil }
+        let response = try await request(td("getProxies"))
+        guard let enabled = response.objects("proxies").first(where: { $0.bool("is_enabled") }) else { return nil }
+        let proxy = enabled.object("proxy")
+        return "\(proxy.string("server")):\(proxy.int("port"))"
+    }
+
+    func changeProxy(_ proxy: MTProtoProxy?) {
+        guard self.proxy != proxy else { return }
+        self.proxy = proxy
+        connection = ""
+        legacyProxyEnabled = false
+        proxyTimedOut = false
+        proxyStatusTask?.cancel()
+        proxyStatusTask = nil
+        updateProxyStatusTimer()
+        guard client != nil else { return }
+        setNetwork(false)
+        transportReady = false
+        isRestarting = true
+        close()
+    }
+
+    func disableLegacyProxy() async throws {
+        guard proxy == nil else { return }
+        let currentClient = client
+        _ = try await request(td("disableProxy"))
+        guard currentClient == client, proxy == nil, !closeInProgress else { return }
+        legacyProxyEnabled = false
+    }
+
+    func loadContacts(refresh: Bool = false) async throws {
+        guard refresh || !didLoadContacts else { return }
+        let response = try await request(td("getContacts"))
+        contactIDs = Set((response["user_ids"] as? [NSNumber] ?? []).map(\.int64Value))
+        didLoadContacts = true
+    }
+
+    func privateChat(with userID: Int64) async throws -> ChatSummary {
+        let response = try await request(td("createPrivateChat", ["user_id": userID, "force": false]))
+        let chat = ChatSummary(response)
+        guard chat.id != 0, chat.type == "chatTypePrivate", chat.peerID == userID else { throw ClientError.invalidResponse }
+        if chats[chat.id] == nil { chats[chat.id] = chat }
+        return chats[chat.id] ?? chat
+    }
+
+    func refreshProfile() async throws {
+        let user = try await request(td("getMe"))
+        myUserID = user.int("id")
+        rememberUser(user)
+        bio = try await profileBio(for: myUserID)
+    }
+
+    func profileBio(for userID: Int64) async throws -> String {
+        try await profileDetails(for: userID).bio
+    }
+
+    func profileDetails(for userID: Int64) async throws -> ProfileDetails {
+        if people[userID] == nil {
+            let user = try await request(td("getUser", ["user_id": userID]))
+            guard user.type == "user", user.int("id") == userID else { throw ClientError.invalidResponse }
+            rememberUser(user)
+        }
+        let full = try await request(td("getUserFullInfo", ["user_id": userID]))
+        return ProfileDetails(full)
+    }
+
+    func profileGifts(for userID: Int64, after offset: String) async throws -> ([ProfileGift], String) {
+        let raw = try await request(td("getReceivedGifts", [
+            "business_connection_id": "", "owner_id": td("messageSenderUser", ["user_id": userID]),
+            "exclude_unsaved": true, "offset": offset, "limit": 25
+        ]))
+        return (raw.objects("gifts").map(ProfileGift.init), raw.string("next_offset"))
+    }
+
+    func profileAudio(for userID: Int64, offset: Int) async throws -> ([ProfileAudio], Int) {
+        let raw = try await request(td("getUserProfileAudios", ["user_id": userID, "offset": offset, "limit": 25]))
+        let audios = raw.objects("audios")
+        let next = offset + audios.count
+        return (audios.compactMap(ProfileAudio.init), !audios.isEmpty && next < raw.int("total_count") ? next : 0)
+    }
+
+    func currentSession() async throws -> ActiveSession {
+        let result = try await request(td("getActiveSessions"))
+        guard let session = result.objects("sessions").first(where: { $0.bool("is_current") }) else {
+            throw ClientError.invalidResponse
+        }
+        return ActiveSession(session)
+    }
+
+    func authenticate(_ value: String) async throws {
+        switch authorization {
+        case "authorizationStateWaitPhoneNumber":
+            let clean = value.filter { $0 == "+" || $0.isASCII && $0.isNumber }
+            guard clean.first == "+", (8...16).contains(clean.count),
+                  clean.dropFirst().allSatisfy({ $0.isASCII && $0.isNumber }) else {
+                throw LoginError.invalidPhone
+            }
+            _ = try await request(td("setAuthenticationPhoneNumber", ["phone_number": clean]))
+        case "authorizationStateWaitCode":
+            _ = try await request(td("checkAuthenticationCode", ["code": value.trimmingCharacters(in: .whitespacesAndNewlines)]))
+        case "authorizationStateWaitPassword":
+            _ = try await request(td("checkAuthenticationPassword", ["password": value]))
+        case "authorizationStateWaitEmailAddress":
+            _ = try await request(td("setAuthenticationEmailAddress", ["email_address": value.trimmingCharacters(in: .whitespacesAndNewlines)]))
+        case "authorizationStateWaitEmailCode":
+            let code = td("emailAddressAuthenticationCode", ["code": value.trimmingCharacters(in: .whitespacesAndNewlines)])
+            _ = try await request(td("checkAuthenticationEmailCode", ["code": code]))
+        default:
+            throw ClientError.unavailable
+        }
+    }
+
+    func resendCode() async throws {
+        guard authorization == "authorizationStateWaitCode" else { throw ClientError.unavailable }
+        _ = try await request(td("resendAuthenticationCode", ["reason": td("resendCodeReasonUserRequest")]))
+    }
+
+    func lookupChat(_ query: String) async throws -> ChatSummary {
+        let handle = query.trimmingCharacters(in: .whitespacesAndNewlines).trimmingPrefix("@")
+        guard !handle.isEmpty, handle.utf8.count <= 64,
+              handle.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 95 }) else {
+            throw LoginError.invalidUsername
+        }
+        let raw = try await request(td("searchPublicChat", ["username": String(handle)]))
+        let chat = ChatSummary(raw)
+        guard chat.id != 0, !chat.isSecret else { throw ClientError.invalidResponse }
+        if chats[chat.id] == nil { chats[chat.id] = chat }
+        return chat
+    }
+
+    func logout() async throws {
+        guard !closeInProgress else { throw ClientError.unavailable }
+        eraseOnClose = true
+        do {
+            if authorization == "authorizationStateReady" {
+                _ = try await request(td("logOut"), seconds: 40)
+            } else if client != nil {
+                close()
+            } else {
+                onErase(id)
+            }
+        } catch {
+            if authorization != "authorizationStateLoggingOut" &&
+                authorization != "authorizationStateClosing" && authorization != "authorizationStateClosed" {
+                eraseOnClose = false
+            }
+            throw error
+        }
+    }
+
+    func listChats(archived: Bool = false) async throws {
+        if archived ? didLoadArchive : didLoadChats { return }
+        try await moreChats(archived: archived)
+    }
+
+    func moreChats(archived: Bool) async throws {
+        let list = td(archived ? "chatListArchive" : "chatListMain")
+        do {
+            _ = try await request(td("loadChats", ["chat_list": list, "limit": 35]))
+        } catch let error as TelegramError where error.code == 404 {
+            // End of the list.
+        }
+        if archived {
+            let result = try await request(td("getChats", ["chat_list": list, "limit": 100]))
+            for id in result.ids("chat_ids") {
+                if chats[id] == nil { _ = try? await chatDetails(id) }
+                chats[id]?.listedInArchive = true
+            }
+        }
+        if archived { didLoadArchive = true } else { didLoadChats = true }
+    }
+
+    func chatDetails(_ id: Int64) async throws -> ChatSummary {
+        let raw = try await request(td("getChat", ["chat_id": id]))
+        let chat = ChatSummary(raw)
+        guard chat.id == id, !chat.isSecret else { throw ClientError.invalidResponse }
+        if chats[id] == nil { chats[id] = chat }
+        return chats[id] ?? chat
+    }
+
+    func searchKnownChats(_ term: String) async throws -> [ChatSummary] {
+        guard !term.isEmpty else { return [] }
+        let result = try await request(td("searchChats", ["query": term, "limit": 50]))
+        var matches: [ChatSummary] = []
+        for id in result.ids("chat_ids") {
+            try Task.checkCancellation()
+            if let known = chats[id] { matches.append(known) }
+            else if let chat = try? await chatDetails(id) { matches.append(chat) }
+        }
+        return matches
+    }
+
+    func refreshStories() async throws {
+        try await loadStories(archived: false)
+    }
+
+    func loadStories(archived: Bool) async throws {
+        do {
+            _ = try await request(td("loadActiveStories", ["story_list": td(archived ? "storyListArchive" : "storyListMain")]))
+        } catch let error as TelegramError where error.code == 404 {
+            // All active stories in this list are loaded.
+        }
+    }
+
+    func stories(in chatID: Int64) async throws -> ActiveStories {
+        let active = try await request(td("getChatActiveStories", ["chat_id": chatID]))
+        let result = ActiveStories(active)
+        let posted = try? await request(td("getChatPostedToChatPageStories", [
+            "chat_id": chatID, "from_story_id": 0, "limit": 20
+        ]))
+        try Task.checkCancellation()
+        var keys = result.stories
+        var seen = Set(keys)
+        for story in posted?.objects("stories") ?? [] {
+            let id = story.int("id")
+            let key = StoryKey(chatID: chatID, storyID: id)
+            if id > 0, seen.insert(key).inserted { keys.append(key) }
+        }
+        return ActiveStories(id: chatID, order: result.order, stories: keys)
+    }
+
+    func enterChat(_ chat: ChatSummary) async throws {
+        guard !chat.isSecret else { throw ClientError.protectedContent }
+        if currentChatID != chat.id {
+            currentChatID = chat.id
+            messages = []
+            sentTypingAt = nil
+        }
+        try await loadHistory(chat, before: 0)
+    }
+
+    func leaveChat(_ chatID: Int64) {
+        guard currentChatID == chatID else { return }
+        drafts.flush()
+        if !settings.ghost.hideActions { sendTypingCancel() }
+        currentChatID = nil
+        messages = []
+    }
+
+    func loadHistory(_ chat: ChatSummary, before: Int64) async throws {
+        var cursor = before
+        var remaining = 40
+        // TDLib may return a short cached page before it can load the next page.
+        for _ in 0..<8 {
+            try Task.checkCancellation()
+            guard currentChatID == chat.id, remaining > 0 else { return }
+            let raw = try await request(td("getChatHistory", [
+                "chat_id": chat.id, "from_message_id": cursor,
+                "offset": 0, "limit": remaining, "only_local": false
+            ]))
+            try Task.checkCancellation()
+            guard currentChatID == chat.id else { return }
+            let liveChat = chats[chat.id] ?? chat
+            let page = raw.objects("messages").map { ChatMessage($0, chat: liveChat) }
+                .filter { $0.chatID == chat.id && $0.id > 0 && (cursor == 0 || $0.id < cursor) }
+            guard let oldest = page.map(\.id).min() else { return }
+            merge(page, loadingOlder: before != 0)
+            if archives(liveChat) { history.ingest(page, chat: liveChat) }
+            remaining -= Set(page.map(\.id)).count
+            cursor = oldest
+        }
+    }
+
+    func searchLocal(_ query: String, in chat: ChatSummary) -> [ChatMessage] {
+        guard !chat.isSecret, !query.isEmpty else { return [] }
+        return messages.reversed().filter { $0.chatID == chat.id && $0.matchesLocalSearch(query) }
+    }
+
+    func markChatRead(_ chat: ChatSummary) async throws {
+        guard let currentClient = client, connection == "connectionStateReady" else { throw ClientError.unavailable }
+        let raw = try await request(td("getChat", ["chat_id": chat.id]))
+        let latest = ChatSummary(raw)
+        guard latest.hasUnread else { return }
+        guard latest.id == chat.id, !latest.isSecret, latest.autoDelete == 0 else {
+            throw ClientError.manualReadUnavailable
+        }
+        if latest.unread > 0 {
+            var last = ChatMessage(raw.object("last_message"), chat: latest)
+            if last.pending || last.failed {
+                last = messages.last(where: { $0.chatID == chat.id && $0.id < last.id && !$0.pending && !$0.failed }) ?? last
+            }
+            guard last.canAnchorManualRead, last.chatID == chat.id,
+                  last.id > raw.int("last_read_inbox_message_id") else { throw ClientError.manualReadUnavailable }
+            try Task.checkCancellation()
+            // This route is reachable only from the user's one-chat confirmation.
+            guard let client, client == currentClient, isReady, isConnectedForUI, !closeInProgress,
+                  connection == "connectionStateReady" else { throw ClientError.unavailable }
+            _ = try await TDTransport.shared.ask(client, td("viewMessages", [
+                "chat_id": chat.id, "message_ids": [last.id],
+                "force_read": true, "source": td("messageSourceOther")
+            ]))
+            returnOfflineIfNeeded()
+        } else if latest.markedUnread {
+            try Task.checkCancellation()
+            guard client == currentClient else { throw ClientError.unavailable }
+            _ = try await request(td("toggleChatIsMarkedAsUnread", ["chat_id": chat.id, "is_marked_as_unread": false]))
+        }
+    }
+
+    func viewed(_ message: ChatMessage) {
+        guard !message.outgoing && !message.ephemeral else { return }
+        privacyPost(td("viewMessages", [
+            "chat_id": message.chatID, "message_ids": [message.id],
+            "force_read": true, "source": td("messageSourceChatHistory")
+        ]))
+    }
+
+    func draftChanged(in chat: Int64, isEmpty: Bool) {
+        guard currentChatID == chat, !settings.ghost.hideActions else { return }
+        if isEmpty {
+            sendTypingCancel()
+        } else if sentTypingAt.map({ Date().timeIntervalSince($0) >= 5 }) ?? true {
+            sentTypingAt = Date()
+            privacyPost(td("sendChatAction", ["chat_id": chat, "action": td("chatActionTyping")]))
+        }
+    }
+
+    func story(_ story: StoryKey) async throws -> StoryViewData {
+        let value = try await request(td("getStory", storyFields(story).merging(["only_local": false]) { _, new in new }))
+        return StoryViewData(value)
+    }
+
+    func storyDisplayed(_ story: StoryKey) {
+        guard !settings.ghost.hideStories, isReady, isConnectedForUI else { return }
+        if currentStory == story { return }
+        endStory()
+        currentStory = story
+        privacyPost(td("openStory", storyFields(story)))
+    }
+
+    func endStory() {
+        guard let story = currentStory else { return }
+        currentStory = nil
+        post(td("closeStory", storyFields(story)))
+    }
+
+    func sendText(_ text: String, to chatID: Int64, replyTo: ReplyTarget? = nil) async throws {
+        let clean = TextSafety.clean(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        try await send(td("inputMessageText", [
+            "text": TDObject.formattedText(clean),
+            "link_preview_options": td("linkPreviewOptions", ["is_disabled": true])
+        ]), to: chatID, replyTo: replyTo)
+    }
+
+    func botCommands(in chat: ChatSummary) async throws -> [BotCommand] {
+        guard chat.type == "chatTypePrivate", chat.peerID > 0 else { return [] }
+        if people[chat.peerID] == nil {
+            let user = try await request(td("getUser", ["user_id": chat.peerID]))
+            try Task.checkCancellation()
+            if user.int("id") == chat.peerID { rememberUser(user) }
+        }
+        guard people[chat.peerID]?.isBot == true else { return [] }
+        let info = try await request(td("getUserFullInfo", ["user_id": chat.peerID]))
+        try Task.checkCancellation()
+        var seen = Set<String>()
+        var commands = info.object("bot_info").objects("commands").compactMap(BotCommand.init)
+            .filter { seen.insert($0.text).inserted }
+        if !seen.contains("/start") { commands.insert(.start, at: 0) }
+        return commands
+    }
+
+    func replyKeyboard(in chat: ChatSummary) async throws -> BotKeyboard? {
+        guard let id = (chats[chat.id] ?? chat).replyKeyboardMessageID else { return nil }
+        if let message = messages.first(where: { $0.chatID == chat.id && $0.id == id }) {
+            return message.botKeyboard
+        }
+        let raw = try await request(td("getMessage", ["chat_id": chat.id, "message_id": id]))
+        try Task.checkCancellation()
+        guard raw.int("chat_id") == chat.id, raw.int("id") == id,
+              chats[chat.id]?.replyKeyboardMessageID == id else { return nil }
+        let keyboard = BotKeyboard(raw.object("reply_markup"))
+        return keyboard?.isInline == false ? keyboard : nil
+    }
+
+    func pressBotButton(_ button: BotButton, on message: ChatMessage) async throws -> String {
+        guard currentChatID == message.chatID, !message.ephemeral, !message.pending, !message.failed,
+              case let .callback(data) = button.action,
+              let keyboard = messages.first(where: { $0.id == message.id && $0.chatID == message.chatID })?.botKeyboard,
+              keyboard.isInline, keyboard.rows.contains(where: { $0.contains(button) }) else {
+            throw ClientError.unavailable
+        }
+        let answer = try await request(td("getCallbackQueryAnswer", [
+            "chat_id": message.chatID, "message_id": message.id,
+            "payload": td("callbackQueryPayloadData", ["data": data])
+        ]))
+        returnOfflineIfNeeded()
+        return TextSafety.clean(answer.string("text"))
+    }
+
+    func copy(_ message: ChatMessage, to chatID: Int64) async throws {
+        guard message.canArchive else { throw ClientError.protectedContent }
+        try await sendText(message.displayText, to: chatID)
+    }
+
+    func downloadStory(_ media: StoryMedia) async throws -> URL {
+        let command = td("downloadFile", [
+            "file_id": media.fileID, "priority": 16, "offset": 0, "limit": media.byteLimit + 1, "synchronous": true
+        ])
+        return try await withTaskCancellationHandler {
+            let file = try await request(command, seconds: 90)
+            try Task.checkCancellation()
+            return try media.checkedFile(file, database: tdDB, media: tdFiles)
+        } onCancel: { [weak self] in
+            Task { @MainActor in
+                self?.post(td("cancelDownloadFile", ["file_id": media.fileID, "only_if_pending": false]))
+            }
+        }
+    }
+
+    func releaseStory(_ media: StoryMedia) {
+        post(td("cancelDownloadFile", ["file_id": media.fileID, "only_if_pending": false]))
+        post(td("deleteFile", ["file_id": media.fileID]))
+    }
+
+    func privacyRules(_ setting: TelegramPrivacySetting) async throws -> [TelegramPrivacyRule] {
+        let raw = try await request(td("getUserPrivacySettingRules", ["setting": setting.key]))
+        return raw.objects("rules").map(TelegramPrivacyRule.init)
+    }
+
+    func setPrivacyRules(_ rules: [TelegramPrivacyRule], for setting: TelegramPrivacySetting) async throws {
+        _ = try await request(td("setUserPrivacySettingRules", [
+            "setting": setting.key, "rules": td("userPrivacySettingRules", ["rules": rules.map(\.request)])
+        ]))
+    }
+
+    func readDatePrivacy() async throws -> Bool {
+        try await request(td("getReadDatePrivacySettings")).bool("show_read_date")
+    }
+
+    func setReadDatePrivacy(_ value: Bool) async throws {
+        _ = try await request(td("setReadDatePrivacySettings", [
+            "settings": td("readDatePrivacySettings", ["show_read_date": value])
+        ]))
+    }
+
+    func newChatPrivacy() async throws -> (allowUnknown: Bool, stars: Int64) {
+        let raw = try await request(td("getNewChatPrivacySettings"))
+        return (raw.bool("allow_new_chats_from_unknown_users"), raw.int("incoming_paid_message_star_count"))
+    }
+
+    func setNewChatPrivacy(allowUnknown: Bool, stars: Int64) async throws {
+        _ = try await request(td("setNewChatPrivacySettings", ["settings": td("newChatPrivacySettings", [
+            "allow_new_chats_from_unknown_users": allowUnknown,
+            "incoming_paid_message_star_count": stars
+        ])]))
+    }
+
+    func defaultDeleteDays() async throws -> Int {
+        Int(try await request(td("getDefaultMessageAutoDeleteTime")).int("time") / 86_400)
+    }
+
+    func setDefaultDeleteDays(_ days: Int) async throws {
+        _ = try await request(td("setDefaultMessageAutoDeleteTime", [
+            "message_auto_delete_time": td("messageAutoDeleteTime", ["time": days * 86_400])
+        ]))
+    }
+
+    func inactivityDays() async throws -> Int {
+        Int(try await request(td("getAccountTtl")).int("days"))
+    }
+
+    func setInactivityDays(_ days: Int) async throws {
+        _ = try await request(td("setAccountTtl", ["ttl": td("accountTtl", ["days": days])]))
+    }
+
+    func connections(websites: Bool) async throws -> [PrivacyConnection] {
+        let raw = try await request(td(websites ? "getConnectedWebsites" : "getActiveSessions"))
+        return raw.objects(websites ? "websites" : "sessions").compactMap(PrivacyConnection.init)
+    }
+
+    func removeConnection(_ connection: PrivacyConnection, website: Bool) async throws {
+        guard !connection.current else { throw ClientError.unavailable }
+        _ = try await request(td(website ? "disconnectWebsite" : "terminateSession", [
+            (website ? "website_id" : "session_id"): connection.id
+        ]))
+    }
+
+    func loginPasskeys() async throws -> [LoginPasskey] {
+        try await request(td("getLoginPasskeys")).objects("passkeys").compactMap(LoginPasskey.init)
+    }
+
+    func removeLoginPasskey(_ passkey: LoginPasskey) async throws {
+        _ = try await request(td("removeLoginPasskey", ["passkey_id": passkey.id]))
+    }
+
+    func terminateOtherSessions() async throws {
+        _ = try await request(td("terminateAllOtherSessions"))
+    }
+
+    func blockedSenders(stories: Bool, offset: Int) async throws -> ([PrivacySender], Int64) {
+        let raw = try await request(td("getBlockedMessageSenders", [
+            "block_list": td(stories ? "blockListStories" : "blockListMain"), "offset": offset, "limit": 50
+        ]))
+        return (raw.objects("senders").compactMap(PrivacySender.init), raw.int("total_count"))
+    }
+
+    func setBlocked(_ sender: PrivacySender, stories: Bool, blocked: Bool) async throws {
+        var params: TDObject = ["sender_id": sender.request]
+        if blocked { params["block_list"] = td(stories ? "blockListStories" : "blockListMain") }
+        _ = try await request(td("setMessageSenderBlockList", params))
+    }
+
+    func archivePrivacy() async throws -> ArchivePrivacySettings {
+        try await ArchivePrivacySettings(request(td("getArchiveChatListSettings")))
+    }
+
+    func setArchivePrivacy(_ archive: ArchivePrivacySettings) async throws {
+        _ = try await request(td("setArchiveChatListSettings", ["settings": archive.request]))
+    }
+
+    func passwordState() async throws -> TelegramPasswordState {
+        try await TelegramPasswordState(request(td("getPasswordState")))
+    }
+
+    func changePassword(old: String, new: String, hint: String, email: String) async throws -> TelegramPasswordState {
+        try await TelegramPasswordState(request(td("setPassword", [
+            "old_password": old, "new_password": new, "new_hint": hint,
+            "set_recovery_email_address": !email.isEmpty, "new_recovery_email_address": email
+        ])))
+    }
+
+    func confirmRecoveryEmail(_ code: String) async throws -> TelegramPasswordState {
+        try await TelegramPasswordState(request(td("checkRecoveryEmailAddressCode", ["code": code])))
+    }
+
+    private func start() {
+        guard client == nil, !closeInProgress, !eraseOnClose, !sessionEnded else { return }
+        authorization = "starting"
+        connection = ""
+        legacyProxyEnabled = false
+        proxyTimedOut = false
+        transportReady = false
+        error = nil
+        client = TDTransport.shared.connect { [weak self] object in self?.update(object) }
+        // TDLib emits its configuration state after the first request.
+        post(td("getAuthorizationState"))
+        setNetwork(false)
+    }
+
+    private func configure() {
+        var parameters = settings.device.parameters
+        parameters.merge([
+            "api_id": credentials.id, "api_hash": credentials.hash,
+            "database_directory": tdDB.path, "files_directory": tdFiles.path,
+            "database_encryption_key": key.base64EncodedString(),
+            "use_file_database": true, "use_chat_info_database": true,
+            "use_message_database": true, "use_secret_chats": false,
+            "use_test_dc": false
+        ]) { _, new in new }
+        let safeOptions: [(String, Any)] = [
+            ("disable_animated_emoji", true),
+            ("disable_network_statistics", true),
+            ("ignore_file_names", true),
+            ("ignore_inline_thumbnails", true),
+            ("use_pfs", true),
+            ("use_storage_optimizer", true),
+            ("storage_max_files_size", 192 * 1_048_576),
+            ("storage_max_file_count", 512),
+            ("xgram_proxy_only", proxy != nil)
+        ]
+        for (name, value) in safeOptions { setOption(name, value) }
+        guard let client else { return }
+        let proxy = self.proxy
+        Task { [weak self] in
+            do {
+                let transport = TDTransport.shared
+                _ = try await transport.ask(client, td("setTdlibParameters", parameters))
+                guard let self, self.client == client, !self.closeInProgress else { return }
+                let usesLegacyProxy = try await self.configureProxy(proxy, on: client)
+                guard self.client == client, !self.closeInProgress else { return }
+                self.legacyProxyEnabled = usesLegacyProxy
+                self.transportReady = true
+                self.setNetwork(self.isConnectedForUI)
+                self.updateProxyStatusTimer()
+                if self.isReady { self.prepareAuthorizedAccount() }
+            } catch {
+                if let self, self.client == client, !self.closeInProgress {
+                    if proxy != nil { self.proxyTimedOut = true }
+                    self.error = proxy == nil ? error.localizedDescription : ClientError.proxyUnavailable.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func configureProxy(_ proxy: MTProtoProxy?, on client: Int32) async throws -> Bool {
+        let transport = TDTransport.shared
+        var currentProxyID: Int64?
+        if let proxy {
+            let policy = try await transport.ask(client, td("getOption", ["name": "xgram_proxy_only_enforced"]))
+            guard policy.type == "optionValueBoolean", policy.bool("value") else { throw ClientError.proxyUnavailable }
+            let added = try await transport.ask(client, proxy.addRequest)
+            guard added.type == "addedProxy", added.bool("is_enabled"), added.int("id") > 0 else {
+                throw ClientError.proxyUnavailable
+            }
+            currentProxyID = added.int("id")
+        }
+        let saved = try await transport.ask(client, td("getProxies"))
+        let entries = saved.objects("proxies")
+        for entry in entries where entry.string("comment") == MTProtoProxy.managedComment &&
+            entry.int("id") != currentProxyID {
+            _ = try await transport.ask(client, td("removeProxy", ["proxy_id": entry.int("id")]))
+        }
+        if let currentProxyID {
+            guard entries.contains(where: { $0.int("id") == currentProxyID && $0.bool("is_enabled") }) else {
+                throw ClientError.proxyUnavailable
+            }
+        }
+        return proxy == nil && entries.contains { $0.string("comment") != MTProtoProxy.managedComment && $0.bool("is_enabled") }
+    }
+
+    private func updateProxyStatusTimer() {
+        guard !sessionEnded, proxy != nil, isConnectedForUI,
+              !transportReady || connection != "connectionStateReady" || closeInProgress else {
+            proxyStatusTask?.cancel()
+            proxyStatusTask = nil
+            proxyTimedOut = false
+            return
+        }
+        guard proxyStatusTask == nil, !proxyTimedOut else { return }
+        proxyStatusTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(8)) }
+            catch { return }
+            self?.proxyStatusTask = nil
+            self?.proxyTimedOut = true
+        }
+    }
+
+    private func prepareAuthorizedAccount() {
+        guard isReady, isConnectedForUI else { return }
+        if !settings.ghost.hideOnline { setOnline(true) }
+        Task { [weak self] in
+            guard let self, let user = try? await self.request(td("getMe")) else { return }
+            self.myUserID = user.int("id")
+            self.rememberUser(user)
+        }
+    }
+
+    private func close() {
+        guard client != nil, !closeInProgress else { return }
+        closeInProgress = true
+        endStory()
+        offlineTask?.cancel()
+        offlineTask = nil
+        history.flushPending()
+        drafts.flush()
+        post(td("close"))
+    }
+
+    private func setOption(_ name: String, _ value: Any) {
+        let kind = value is Bool ? "optionValueBoolean" : "optionValueInteger"
+        post(td("setOption", ["name": name, "value": td(kind, ["value": value])]))
+    }
+
+    private func setNetwork(_ available: Bool) {
+        post(td("setNetworkType", ["type": td(available ? "networkTypeOther" : "networkTypeNone")]))
+    }
+
+    private func setOnline(_ online: Bool) {
+        if online && settings.ghost.hideOnline { return }
+        setOption("online", online)
+    }
+
+    private func returnOfflineIfNeeded() {
+        guard settings.ghost.returnOffline, settings.ghost.hideOnline else { return }
+        offlineTask?.cancel()
+        offlineTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(350)) }
+            catch { return }
+            guard let self, self.isReady, self.isConnectedForUI,
+                  self.settings.ghost.returnOffline, self.settings.ghost.hideOnline else { return }
+            self.setOnline(false)
+        }
+    }
+
+    private func sendTypingCancel() {
+        guard let chat = currentChatID, sentTypingAt != nil else { return }
+        sentTypingAt = nil
+        post(td("sendChatAction", ["chat_id": chat, "action": td("chatActionCancel")]))
+    }
+
+    private func storyFields(_ story: StoryKey) -> TDObject {
+        ["story_poster_chat_id": story.chatID, "story_id": story.storyID]
+    }
+
+    private func send(_ content: TDObject, to chatID: Int64, replyTo: ReplyTarget? = nil) async throws {
+        guard chats[chatID]?.isSecret == false else { throw ClientError.protectedContent }
+        var fields: TDObject = ["chat_id": chatID, "input_message_content": content]
+        if let replyTo {
+            let replyFields = try replyTo.fields(for: chatID)
+            do {
+                let properties = try await request(td("getMessageProperties", [
+                    "chat_id": chatID, "message_id": replyTo.messageID
+                ]))
+                guard properties.bool("can_be_replied") else { throw ClientError.replyUnavailable }
+            } catch let error as TelegramError where error.code == 404 || error.token == "MESSAGE_ID_INVALID" {
+                throw ClientError.replyUnavailable
+            }
+            fields.merge(replyFields) { original, _ in original }
+        }
+        let raw = try await request(td("sendMessage", fields))
+        let message = ChatMessage(raw, chat: chats[chatID])
+        if message.chatID == currentChatID { merge([message]) }
+        if message.failed {
+            throw TelegramError(raw.object("sending_state").object("error"))
+        }
+        returnOfflineIfNeeded()
+    }
+
+    private func request(_ body: TDObject, seconds: Int = 25) async throws -> TDObject {
+        guard let client, !sessionEnded, isConnectedForUI, transportReady, !closeInProgress, settings.ghost.permits(body.type) else {
+            throw ClientError.unavailable
+        }
+        return try await TDTransport.shared.ask(client, body, seconds: seconds)
+    }
+
+    private func post(_ body: TDObject) {
+        if let client { TDTransport.shared.post(client, body) }
+    }
+
+    private func privacyPost(_ body: TDObject) {
+        guard isReady, isConnectedForUI, settings.ghost.permits(body.type) else { return }
+        post(body)
+        if body.type == "viewMessages" || body.type == "openStory" {
+            returnOfflineIfNeeded()
+        }
+    }
+
+    private func merge(_ incoming: [ChatMessage], loadingOlder: Bool = false) {
+        guard !incoming.isEmpty else { return }
+        var byID = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) })
+        for message in incoming where message.id != 0 && message.chatID == currentChatID {
+            if let stored = byID[message.id], stored.edit > message.edit { continue }
+            byID[message.id] = message
+        }
+        messages = byID.values.sorted { $0.id < $1.id }
+        let excess = messages.count - 400
+        if excess > 0 {
+            if loadingOlder { messages.removeLast(excess) }
+            else { messages.removeFirst(excess) }
+        }
+    }
+
+    private func update(_ object: TDObject) {
+        let chat = object.int("chat_id")
+        switch object.type {
+        case "updateAuthorizationState":
+            onAuthorization(object.object("authorization_state"))
+        case "updateConnectionState":
+            connection = object.object("state").type
+            updateProxyStatusTimer()
+        case "updateNewChat":
+            let value = ChatSummary(object.object("chat"))
+            if !value.isSecret { chats[value.id] = value }
+        case "updateChatTitle":
+            chats[chat]?.title = object.string("title")
+        case "updateChatPosition":
+            chats[chat]?.setPosition(object.object("position"))
+        case "updateChatAddedToList", "updateChatRemovedFromList":
+            if object.object("chat_list").type == "chatListArchive" {
+                chats[chat]?.listedInArchive = object.type == "updateChatAddedToList"
+            }
+        case "updateChatReadInbox":
+            chats[chat]?.unread = object.int("unread_count")
+        case "updateChatReplyMarkup":
+            let id = object.object("reply_markup_message").int("id")
+            chats[chat]?.replyKeyboardMessageID = id > 0 ? id : nil
+        case "updateChatIsMarkedAsUnread":
+            chats[chat]?.markedUnread = object.bool("is_marked_as_unread")
+        case "updateChatHasProtectedContent":
+            chats[chat]?.protectedContent = object.bool("has_protected_content")
+        case "updateChatMessageAutoDeleteTime":
+            let ttl = object.int("message_auto_delete_time")
+            chats[chat]?.autoDelete = ttl
+            if ttl > 0 { history.forgetChat(chat) }
+        case "updateChatLastMessage":
+            guard var summary = chats[chat] else { return }
+            summary.order = 0
+            summary.archivedOrder = 0
+            for position in object.objects("positions") { summary.setPosition(position) }
+            let value = object.object("last_message")
+            summary.preview = value.isEmpty ? "" : ChatMessage(value, chat: summary).preview
+            chats[chat] = summary
+        case "updateNewMessage", "updateMessageSendSucceeded", "updateMessageSendFailed":
+            let raw = object.object("message")
+            guard let summary = chats[raw.int("chat_id")] else { return }
+            var message = ChatMessage(raw, chat: summary)
+            if object.type == "updateMessageSendFailed" {
+                message.failureDescription = TelegramError(object.object("error")).errorDescription
+            }
+            if let index = messages.firstIndex(where: { $0.id == object.int("old_message_id") && $0.chatID == message.chatID }) {
+                messages.remove(at: index)
+            }
+            if message.chatID == currentChatID { merge([message]) }
+            if archives(summary) { history.ingest([message], chat: summary) }
+            if object.type == "updateMessageSendFailed", message.chatID != currentChatID {
+                error = message.failureDescription
+            } else if object.type == "updateMessageSendSucceeded" {
+                returnOfflineIfNeeded()
+            }
+        case "updateMessageContent", "updateMessageEdited":
+            let id = object.int("message_id")
+            let content = object.object("new_content")
+            let edit = object.type == "updateMessageEdited" ? object.int("edit_date") : nil
+            if chat == currentChatID, let index = messages.firstIndex(where: { $0.id == id }) {
+                if let edit {
+                    messages[index].edit = edit
+                    messages[index].botKeyboard = BotKeyboard(object.object("reply_markup"))
+                } else { messages[index].apply(content) }
+            }
+            if archiveSettings.includes(chat) { history.edited(chat: chat, id: id, content: content, edit: edit) }
+        case "updateDeleteMessages":
+            let ids = (object["message_ids"] as? [NSNumber] ?? []).map(\.int64Value)
+            if object.bool("from_cache") { return }
+            if chat == currentChatID { messages.removeAll { ids.contains($0.id) } }
+            if archiveSettings.includes(chat) && object.bool("is_permanent") { history.deleted(chat: chat, ids: ids) }
+        case "updateChatActiveStories":
+            let story = ActiveStories(object.object("active_stories"))
+            if story.order == 0 || story.stories.isEmpty { activeStories.removeValue(forKey: story.id) }
+            else { activeStories[story.id] = story }
+        case "updateUser":
+            rememberUser(object.object("user"))
+        case "updateUserFullInfo":
+            if object.int("user_id") == myUserID {
+                bio = object.object("user_full_info").object("bio").string("text")
+            }
+        case "updateOption":
+            if object.string("name") == "my_id" {
+                myUserID = object.object("value").int("value")
+                displayName = me?.name ?? displayName
+            }
+        default:
+            break
+        }
+    }
+
+    private func rememberUser(_ user: TDObject) {
+        let item = TelegramUser(user)
+        guard item.id > 0 else { return }
+        if people[item.id] != item { people[item.id] = item }
+        if item.id == myUserID { displayName = item.name }
+        if didLoadContacts {
+            if item.isContact && !contactIDs.contains(item.id) { contactIDs.insert(item.id) }
+            if !item.isContact && contactIDs.contains(item.id) { contactIDs.remove(item.id) }
+        }
+    }
+
+    private func onAuthorization(_ state: TDObject) {
+        authorization = state.type
+        authorizationDetail = ""
+        switch state.type {
+        case "authorizationStateWaitTdlibParameters":
+            configure()
+        case "authorizationStateWaitPassword":
+            authorizationDetail = state.string("password_hint")
+        case "authorizationStateWaitOtherDeviceConfirmation":
+            authorizationDetail = state.string("link")
+        case "authorizationStateReady":
+            prepareAuthorizedAccount()
+        case "authorizationStateLoggingOut":
+            guard !eraseOnClose, !sessionEnded else { break }
+            var update = settings
+            update.sessionEnded = true
+            settings = update
+            try? LocalVault.save(update, name: "settings.\(id.uuidString)")
+            isRestarting = false
+            history.flushPending()
+            drafts.flush()
+            updateProxyStatusTimer()
+        case "authorizationStateClosed":
+            client = nil
+            closeInProgress = false
+            transportReady = false
+            connection = ""
+            currentChatID = nil
+            messages = []
+            chats = [:]
+            people = [:]
+            contactIDs = []
+            bio = ""
+            activeStories = [:]
+            didLoadChats = false
+            didLoadArchive = false
+            didLoadContacts = false
+            if eraseOnClose { onErase(id) }
+            else if isRestarting && isConnectedForUI { start() }
+            isRestarting = false
+        default:
+            break
+        }
+    }
+
+    enum LoginError: LocalizedError {
+        case invalidPhone, invalidUsername
+        var errorDescription: String? {
+            switch self {
+            case .invalidPhone: "Введите номер в международном формате, начиная с +."
+            case .invalidUsername: "Введите имя Telegram, например @username."
+            }
+        }
+    }
+}

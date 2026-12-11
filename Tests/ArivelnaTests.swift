@@ -1,0 +1,393 @@
+import AVFoundation
+import Foundation
+import XCTest
+@testable import Arivelna
+
+@MainActor
+final class ArivelnaTests: XCTestCase {
+    func testDefaultGhostPolicyAndEditableDeviceProfile() {
+        var ghost = GhostSettings()
+        for request in ["openStory", "closeStory", "viewMessages", "openMessageContent", "sendMessageViewMetrics", "sendChatAction"] {
+            XCTAssertFalse(ghost.permits(request))
+        }
+        XCTAssertTrue(ghost.permits("getStory"))
+        XCTAssertTrue(ghost.permits("getChatHistory"))
+        XCTAssertTrue(ghost.permits("downloadFile"))
+        ghost.hideStories = false
+        XCTAssertTrue(ghost.permits("openStory"))
+        XCTAssertFalse(ghost.permits("viewMessages"))
+        ghost.enable()
+        XCTAssertFalse(ghost.permits("openStory"))
+
+        var profile = DeviceProfile()
+        XCTAssertEqual(profile.parameters["device_model"] as? String, "iPhone 14 Pro Max")
+        XCTAssertEqual(profile.parameters["application_version"] as? String, "Arivelna 0.1.0")
+        XCTAssertEqual(Set(profile.parameters.keys), ["device_model", "system_version", "application_version", "system_language_code"])
+        profile.system = "  "
+        XCTAssertFalse(profile.valid)
+    }
+
+    func testRebrandMigratesPreviousClientNamesAndKeepsCustomProfile() {
+        for previous in ["QuietGram 0.1.0", "Xgram 0.1.0", "arivelna 0.1.0"] {
+            var profile = DeviceProfile(model: "iPhone", system: "iOS 27", client: previous)
+            XCTAssertTrue(profile.updateLegacyClientName())
+            XCTAssertEqual(profile.client, "Arivelna 0.1.0")
+            XCTAssertEqual(profile.model, "iPhone")
+            XCTAssertEqual(profile.system, "iOS 27")
+        }
+        var customized = DeviceProfile(client: "Custom Profile 1.0")
+        XCTAssertFalse(customized.updateLegacyClientName())
+        XCTAssertEqual(customized.client, "Custom Profile 1.0")
+    }
+
+    func testEndedSessionErrorAndServerMetadataAreDistinct() throws {
+        for token in ["SESSION_REVOKED", "SESSION_EXPIRED", "AUTH_KEY_UNREGISTERED"] {
+            let error = TelegramError(td("error", ["code": 401, "message": token]))
+            XCTAssertTrue(try XCTUnwrap(error.errorDescription).contains("Устройства"))
+        }
+        let session = ActiveSession(td("session", [
+            "application_name": "Developer registration", "application_version": "Arivelna 0.1.0",
+            "platform": "Android", "system_version": "iOS 27", "location": "Lithuania"
+        ]))
+        XCTAssertEqual(session.application, "Developer registration")
+        XCTAssertEqual(session.version, "Arivelna 0.1.0")
+        XCTAssertEqual(session.platform, "Android")
+        XCTAssertEqual(session.system, "iOS 27")
+        XCTAssertEqual(session.location, "Lithuania")
+    }
+
+    func testMutualityAppearsOnlyForTelegramContacts() {
+        let mutual = TelegramUser(td("user", ["id": 11, "is_contact": true, "is_mutual_contact": true]))
+        let oneWay = TelegramUser(td("user", ["id": 12, "is_contact": true, "is_mutual_contact": false]))
+        let stranger = TelegramUser(td("user", ["id": 13, "is_contact": false]))
+
+        XCTAssertEqual(mutual.mutuality, "Взаимный контакт")
+        XCTAssertEqual(oneWay.mutuality, "Нет взаимности")
+        XCTAssertNil(stranger.mutuality)
+    }
+
+    func testPrivacyRestrictionExplainedInFailedMessage() throws {
+        let failure = td("error", ["code": 406, "message": "PRIVACY_PREMIUM_REQUIRED"])
+        let description = try XCTUnwrap(TelegramError(failure).errorDescription)
+        XCTAssertTrue(description.contains("контактов"))
+        XCTAssertTrue(description.contains("Telegram Premium"))
+        XCTAssertFalse(description.contains("PRIVACY_PREMIUM_REQUIRED"))
+
+        let failed = ChatMessage(td("message", [
+            "id": 17, "chat_id": 11, "date": 103, "is_outgoing": true,
+            "content": td("messageText", ["text": TDObject.formattedText("Привет")]),
+            "sending_state": td("messageSendingStateFailed", ["error": failure])
+        ]), chat: nil)
+        XCTAssertTrue(failed.failed)
+        XCTAssertEqual(failed.failureDescription, description)
+    }
+
+    func testReplySendsOnlyAnIdentifierInTheOriginalChatAndTopic() throws {
+        var original = td("message", [
+            "id": 71, "chat_id": -11, "date": 103,
+            "topic_id": td("messageTopicForum", ["forum_topic_id": 4]),
+            "content": td("messageText", ["text": TDObject.formattedText("Личный текст")])
+        ])
+        let target = try XCTUnwrap(ReplyTarget(ChatMessage(original, chat: nil)))
+        let fields = try target.fields(for: -11)
+        XCTAssertEqual(Set(fields.keys), ["reply_to", "topic_id"])
+        XCTAssertEqual(fields.object("reply_to").type, "inputMessageReplyToMessage")
+        XCTAssertEqual(fields.object("reply_to").int("message_id"), 71)
+        XCTAssertEqual(Set(fields.object("reply_to").keys), ["@type", "message_id"])
+        XCTAssertEqual(fields.object("topic_id").int("forum_topic_id"), 4)
+        XCTAssertThrowsError(try target.fields(for: -22))
+
+        original["self_destruct_type"] = td("messageSelfDestructTypeImmediately")
+        XCTAssertNil(ReplyTarget(ChatMessage(original, chat: nil)))
+    }
+
+    func testReplyPreviewKeepsOnlySameChatReferenceAndReadsOldArchive() throws {
+        var raw = td("message", ["id": 101, "chat_id": 11, "date": 103])
+        raw["reply_to"] = td("messageReplyToMessage", [
+            "chat_id": 11, "message_id": 71,
+            "quote": td("textQuote", ["text": TDObject.formattedText("Старая цитата")])
+        ])
+        let message = ChatMessage(raw, chat: nil)
+        XCTAssertEqual(message.reply?.sameChatMessageID, 71)
+        let saved = try JSONEncoder().encode(message)
+        XCTAssertNil(saved.range(of: Data("Старая цитата".utf8)))
+
+        raw["reply_to"] = td("messageReplyToMessage", ["chat_id": 12, "message_id": 71])
+        XCTAssertNil(ChatMessage(raw, chat: nil).reply?.sameChatMessageID)
+
+        var previous = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? TDObject)
+        previous["reply"] = nil
+        previous["topic"] = nil
+        let legacy = try JSONDecoder().decode(ChatMessage.self, from: JSONSerialization.data(withJSONObject: previous))
+        XCTAssertEqual(legacy.id, 101)
+        XCTAssertNil(legacy.reply)
+    }
+
+    func testFourIndependentRealTDLibInstances() async throws {
+        let transport = TDTransport.shared
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        _ = try LocalVault.protectedDirectory(root)
+        var closed = Set<Int32>()
+        let clients = (0..<4).map { _ in
+            transport.connect {
+                if $0.object("authorization_state").type == "authorizationStateClosed",
+                   let client = Int32(exactly: $0.int("@client_id")) { closed.insert(client) }
+            }
+        }
+        defer {
+            for client in clients where !closed.contains(client) { transport.post(client, td("close")) }
+            if closed.count == clients.count { try? FileManager.default.removeItem(at: root) }
+        }
+        XCTAssertEqual(Set(clients).count, 4)
+        for (index, client) in clients.enumerated() {
+            let state = try await transport.ask(client, td("getAuthorizationState"))
+            XCTAssertEqual(state.type, "authorizationStateWaitTdlibParameters")
+            let storage = try LocalVault.protectedDirectory(root.appending(path: String(index)))
+            var settings = DeviceProfile().parameters
+            settings.merge([
+                "api_id": 1, "api_hash": String(repeating: "0", count: 32),
+                "use_test_dc": true,
+                "database_directory": storage.path,
+                "files_directory": storage.path,
+                "database_encryption_key": Data(repeating: UInt8(index + 1), count: 32).base64EncodedString(),
+                "use_file_database": true, "use_chat_info_database": true, "use_message_database": true
+            ]) { _, new in new }
+            transport.post(client, td("setNetworkType", ["type": td("networkTypeNone")]))
+            if index == 0 {
+                transport.post(client, td("setOption", ["name": "xgram_proxy_only", "value": td("optionValueBoolean", ["value": true])]))
+            }
+            _ = try await transport.ask(client, td("setTdlibParameters", settings))
+            _ = try await transport.ask(client, td("setNetworkType", ["type": td("networkTypeNone")]))
+            let configured = try await transport.ask(client, td("getAuthorizationState"))
+            XCTAssertEqual(configured.type, "authorizationStateWaitPhoneNumber")
+            if index == 0 {
+                let policy = try await transport.ask(client, td("getOption", ["name": "xgram_proxy_only_enforced"]))
+                XCTAssertEqual(policy.type, "optionValueBoolean")
+                XCTAssertTrue(policy.bool("value"))
+                let proxy = try XCTUnwrap(MTProtoProxy(server: "127.0.0.1", port: "443", secret: String(repeating: "1", count: 32)))
+                let added = try await transport.ask(client, proxy.addRequest)
+                XCTAssertTrue(added.bool("is_enabled"))
+                XCTAssertEqual(added.string("comment"), MTProtoProxy.managedComment)
+            }
+        }
+        for client in clients { transport.post(client, td("close")) }
+        for _ in 0..<50 where closed.count != clients.count { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(closed.count, clients.count)
+    }
+
+    func testEncryptedArchiveKeepsEditsAndDeletionsAcrossLaunches() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let key = Data(repeating: 91, count: 32)
+        let chat = ChatSummary(td("chat", ["id": 11, "title": "Собеседник", "type": td("chatTypePrivate", ["user_id": 11])]))
+        let text = td("messageText", ["text": TDObject.formattedText("first private version")])
+        let first = ChatMessage(td("message", [
+            "id": 7, "chat_id": 11, "date": 101, "content": text
+        ]), chat: chat)
+        let temporary = ChatMessage(td("message", [
+            "id": 8, "chat_id": 11, "date": 102, "auto_delete_in": 0.1, "content": text
+        ]), chat: chat)
+        var archive = try LocalHistory(directory: directory, key: key)
+        archive.ingest([first, temporary], chat: chat)
+        archive.edited(chat: 11, id: 7, content: td("messageText", ["text": TDObject.formattedText("edited")]))
+        archive.deleted(chat: 11, ids: [7])
+        archive.flushPending()
+
+        let sealed = try Data(contentsOf: directory.appending(path: "history.sealed"))
+        XCTAssertNil(sealed.range(of: Data("first private version".utf8)))
+        XCTAssertThrowsError(try LocalHistory(directory: directory, key: Data(repeating: 42, count: 32)))
+        archive = try LocalHistory(directory: directory, key: key)
+        XCTAssertEqual(archive.items(in: 11).count, 1)
+        XCTAssertEqual(archive.items(in: 11).first?.message.text, "edited")
+        XCTAssertEqual(archive.items(in: 11).first?.versions, ["first private version"])
+        XCTAssertTrue(try XCTUnwrap(archive.items(in: 11).first).removed)
+    }
+
+    func testArchiveReadsOldManifestAndAppliesRetentionAndScopedClear() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let key = Data(repeating: 91, count: 32)
+        let now = Int64(Date.now.timeIntervalSince1970)
+        let first = ChatSummary(td("chat", ["id": 11, "title": "Первый чат"]))
+        let second = ChatSummary(td("chat", ["id": 12, "title": "Второй чат"]))
+        let oldText = td("messageText", ["text": TDObject.formattedText("Старая версия")])
+        let document = td("messageDocument", ["caption": TDObject.formattedText("Подпись старого вложения")])
+        let old = ChatMessage(td("message", [
+            "id": 1, "chat_id": first.id, "date": now - 8 * 86_400, "content": oldText
+        ]), chat: first)
+        let recent = ChatMessage(td("message", [
+            "id": 2, "chat_id": first.id, "date": now - 60, "content": document
+        ]), chat: first)
+        let other = ChatMessage(td("message", [
+            "id": 2, "chat_id": second.id, "date": now - 60, "content": oldText
+        ]), chat: second)
+        _ = try LocalVault.protectedDirectory(directory)
+        let mediaName = UUID().uuidString
+        let savedMedia = directory.appending(path: mediaName)
+        try Data([1]).write(to: savedMedia)
+        try LocalVault.saveSealed([
+            "11/1": HistoryRecord(chatTitle: first.title, message: old),
+            "11/2": HistoryRecord(chatTitle: first.title, message: recent, media: mediaName)
+        ], in: directory.appending(path: "history.sealed"), key: key)
+        let archive = try LocalHistory(directory: directory, key: key)
+        XCTAssertEqual(archive.items().map(\.id), [recent.id, old.id])
+        archive.ingest([other], chat: second)
+
+        archive.setRetention(.week)
+        XCTAssertEqual(archive.items(in: first.id).map(\.id), [recent.id])
+        try archive.clear(chat: first.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: savedMedia.path))
+
+        let restored = try LocalHistory(directory: directory, key: key, retention: .week)
+        restored.ingest([old, recent], chat: first)
+        XCTAssertTrue(restored.items(in: first.id).isEmpty)
+        XCTAssertEqual(restored.items(in: second.id).map(\.id), [other.id])
+        let newer = ChatMessage(td("message", [
+            "id": 3, "chat_id": first.id, "date": now + 60, "content": oldText
+        ]), chat: first)
+        restored.ingest([newer], chat: first)
+        XCTAssertEqual(restored.items(in: first.id).map(\.id), [newer.id])
+        restored.flushPending()
+    }
+
+    func testLegacyArchiveSettingsAndSelectedChatScope() throws {
+        var old = AccountSettings()
+        old.ghost.retainHistory = true
+        let decoded = try JSONDecoder().decode(AccountSettings.self, from: JSONEncoder().encode(old))
+        XCTAssertEqual(decoded.archiveSettings.scope, .all)
+        XCTAssertEqual(decoded.archiveSettings.retention, .forever)
+        XCTAssertEqual(AccountSettings().archiveSettings.scope, .off)
+
+        let archive = ArchiveSettings(scope: .selected, retention: .month, selectedChats: [11, 12, 13])
+        XCTAssertTrue(archive.includes(ChatSummary(td("chat", ["id": 11]))))
+        XCTAssertFalse(archive.includes(ChatSummary(td("chat", ["id": 14]))))
+        XCTAssertFalse(archive.includes(ChatSummary(td("chat", ["id": 12, "message_auto_delete_time": 60]))))
+        XCTAssertFalse(archive.includes(ChatSummary(td("chat", ["id": 13, "type": td("chatTypeSecret")]))))
+    }
+
+    func testDraftsAreEncryptedAndSeparatedByAccountAndChat() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try LocalVault.protectedDirectory(directory)
+        let firstFile = directory.appending(path: "first.sealed")
+        let secondFile = directory.appending(path: "second.sealed")
+        let firstKey = Data(repeating: 41, count: 32)
+        let secondKey = Data(repeating: 62, count: 32)
+        let first = LocalDrafts(file: firstFile, key: firstKey)
+        let second = LocalDrafts(file: secondFile, key: secondKey)
+        first.set("личный черновик", for: 11)
+        first.set("другой чат", for: 12)
+        second.set("другой аккаунт", for: 11)
+        first.flush()
+        second.flush()
+
+        XCTAssertNil(try Data(contentsOf: firstFile).range(of: Data("личный черновик".utf8)))
+        let restored = LocalDrafts(file: firstFile, key: firstKey)
+        XCTAssertEqual(restored.text(for: 11), "личный черновик")
+        XCTAssertEqual(restored.text(for: 12), "другой чат")
+        XCTAssertEqual(LocalDrafts(file: secondFile, key: secondKey).text(for: 11), "другой аккаунт")
+        XCTAssertTrue(LocalDrafts(file: firstFile, key: secondKey).hasStorageError)
+        restored.set("", for: 11)
+        restored.set("", for: 12)
+        restored.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: firstFile.path))
+    }
+
+    func testLocalSearchAndManualReadAvoidEphemeralContent() {
+        var raw = td("message", [
+            "id": 10, "chat_id": 11, "date": 103,
+            "content": td("messageText", ["text": TDObject.formattedText("Старое Сообщение")])
+        ])
+        let ordinary = ChatMessage(raw, chat: nil)
+        XCTAssertTrue(ordinary.matchesLocalSearch("сообщение"))
+        XCTAssertTrue(ordinary.canAnchorManualRead)
+        raw["self_destruct_type"] = td("messageSelfDestructTypeImmediately")
+        let ephemeral = ChatMessage(raw, chat: nil)
+        XCTAssertFalse(ephemeral.matchesLocalSearch("сообщение"))
+        XCTAssertFalse(ephemeral.canAnchorManualRead)
+        raw["self_destruct_type"] = nil
+        raw["content"] = td("messageStory")
+        XCTAssertFalse(ChatMessage(raw, chat: nil).canAnchorManualRead)
+        raw["content"] = td("messageText", ["link_preview": td("linkPreview", ["type": td("linkPreviewTypeStory")])])
+        XCTAssertFalse(ChatMessage(raw, chat: nil).canAnchorManualRead)
+        XCTAssertFalse(GhostSettings().permits("viewMessages"))
+    }
+
+    func testTextAndBotActionsKeepUnicodeButIgnoreCustomEmojiAndWebApps() throws {
+        let normal = "Привет 👩‍💻"
+        XCTAssertEqual(TextSafety.clean("Пр\u{202E}ивет 👩‍💻\u{200B}"), normal)
+        let formatted = td("formattedText", [
+            "text": "a🙂c",
+            "entities": [td("textEntity", ["offset": 1, "length": 2, "type": td("textEntityTypeCustomEmoji")])]
+        ])
+        XCTAssertEqual(formatted.plainText, "ac")
+        let keyboard = try XCTUnwrap(BotKeyboard(td("replyMarkupInlineKeyboard", ["rows": [[
+            td("inlineKeyboardButton", ["text": "Подтвердить", "type": td("inlineKeyboardButtonTypeCallback", ["data": "YWJj"])]),
+            td("inlineKeyboardButton", ["text": "Web App", "type": td("inlineKeyboardButtonTypeWebApp")]),
+            td("inlineKeyboardButton", ["text": "Пароль", "type": td("inlineKeyboardButtonTypeCallbackWithPassword")])
+        ]]])))
+        XCTAssertEqual(keyboard.rows.flatMap { $0 }.map(\.title), ["Подтвердить"])
+        XCTAssertTrue(keyboard.isInline)
+    }
+
+    func testStoryDownloadAcceptsSecureStoryPathOnly() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = root.appending(path: "session")
+        let cache = root.appending(path: "media")
+        let stories = try LocalVault.protectedDirectory(database.appending(path: "stories"))
+        let path = stories.appending(path: "sample.jpg")
+        try Data([1, 2, 3]).write(to: path)
+        let media = try XCTUnwrap(StoryMedia(td("storyContentPhoto", [
+            "photo": td("photo", ["sizes": [td("photoSize", ["width": 720, "height": 1280, "photo": td("file", ["id": 21])])]])
+        ])))
+        let local = td("localFile", ["path": path.path, "is_downloading_completed": true])
+        let file = td("file", ["id": 21, "size": 3, "local": local])
+        XCTAssertEqual(try media.checkedFile(file, database: database, media: cache), path.resolvingSymlinksInPath())
+        let elsewhere = database.appending(path: "elsewhere.jpg")
+        try Data([1]).write(to: elsewhere)
+        XCTAssertThrowsError(try media.checkedFile(td("file", [
+            "id": 21, "local": td("localFile", ["path": elsewhere.path, "is_downloading_completed": true])
+        ]), database: database, media: cache))
+    }
+
+    func testJPEGMetadataAndTrailingDataAreRemoved() throws {
+        let source = Data([0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x04, 0x11, 0x22,
+                           0xFF, 0xDA, 0x00, 0x02, 0x33, 0xFF, 0x00, 0x38, 0xFF, 0xD9, 0xFF])
+        XCTAssertEqual(try StoryFileSafety.stripJPEGMetadata(source),
+                       Data([0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x33, 0xFF, 0x00, 0x38, 0xFF, 0xD9]))
+        XCTAssertThrowsError(try StoryFileSafety.stripJPEGMetadata(source.dropLast(3)))
+    }
+
+    func testStoryVideoIsPlayableWithoutSourceTags() async throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "story-metadata", withExtension: "mp4"))
+        let tag = Data("ArivelnaPrivateTag".utf8)
+        XCTAssertNotNil(try Data(contentsOf: fixture).range(of: tag))
+        let result = try await StoryFileSafety.video(fixture)
+        defer { try? FileManager.default.removeItem(at: result) }
+        XCTAssertNil(try Data(contentsOf: result).range(of: tag))
+        let asset = AVURLAsset(url: result)
+        let playable = try await asset.load(.isPlayable)
+        XCTAssertTrue(playable)
+    }
+
+    func testPrivacyChangesPreserveExceptionsAndArchiveMembership() {
+        let restrict = TelegramPrivacyRule(type: "userPrivacySettingRuleRestrictUsers", ids: [8, 9])
+        let audience = PrivacyAudience.everyone.rule
+        let rules = [restrict, TelegramPrivacyRule(type: audience)]
+        let changed = TelegramPrivacyRule.replacingAudience(rules, with: .contacts)
+        XCTAssertEqual(changed.first, restrict)
+        XCTAssertEqual(changed.last?.audience, .contacts)
+        let exceptions = TelegramPrivacyRule.editingExceptions(changed, allow: true, chats: false, ids: [9])
+        XCTAssertEqual(exceptions.map(\.ids), [[9], [8], []])
+        let chat = ChatSummary(td("chat", ["id": 11, "chat_lists": [td("chatListArchive")]]))
+        XCTAssertTrue(chat.inArchive)
+    }
+
+    func testGiftDoesNotInventUnavailableSender() {
+        let gift = ProfileGift(td("receivedGift", ["gift": td("sentGiftRegular", ["gift": td("gift", ["id": "30"])])]))
+        XCTAssertEqual(gift.giftID, "30")
+        XCTAssertNil(gift.sender)
+        XCTAssertNil(gift.originalSender)
+    }
+}

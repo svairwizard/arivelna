@@ -1,0 +1,678 @@
+import SwiftUI
+
+struct ChatListScreen: View {
+    let account: TelegramAccount
+    let hub: AccountHub
+    @State private var archived = false
+    @State private var history = false
+    @State private var query = ""
+    @State private var postStories: ActiveStories?
+    @State private var found: ChatSummary?
+    @State private var knownSearch: [ChatSummary] = []
+    @State private var network = false
+    @State private var error: String?
+
+    private var chats: [ChatSummary] {
+        let term = TextSafety.clean(query).trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidates = account.chats.values.filter { item in
+            if term.isEmpty { return archived ? item.inArchive : item.order != 0 && !item.inArchive }
+            if archived && !item.inArchive { return false }
+            return item.title.localizedCaseInsensitiveContains(term) ||
+                account.people[item.peerID]?.username?.localizedCaseInsensitiveContains(String(term.drop(while: { $0 == "@" }))) == true
+        }
+        let sorted = candidates.sorted { lhs, rhs in
+            let a = max(lhs.order, lhs.archivedOrder)
+            let b = max(rhs.order, rhs.archivedOrder)
+            return (a, lhs.id) > (b, rhs.id)
+        }
+        guard !term.isEmpty else { return sorted }
+        var seen = Set(sorted.map(\.id))
+        return sorted + knownSearch.filter { (!archived || $0.inArchive) && seen.insert($0.id).inserted }
+    }
+
+    var body: some View {
+        List {
+            if query.isEmpty {
+                Button(archived ? "Основные чаты" : "Архив", systemImage: archived ? "tray" : "archivebox") {
+                    archived.toggle()
+                }
+            }
+            if !archived && query.isEmpty && !account.activeStories.isEmpty {
+                Section("Истории") {
+                    storiesBar
+                }
+            }
+            if query.first == "@" && query.count > 1 {
+                Section {
+                    if let found {
+                        NavigationLink(value: found) { ChatListRow(chat: found, showUnread: false) }
+                    } else {
+                        Button("Найти в Telegram", systemImage: "magnifyingglass") {
+                            let username = query
+                            Task { await run {
+                                let result = try await account.lookupChat(username)
+                                if query == username { found = result }
+                            } }
+                        }
+                    }
+                }
+            }
+            Section {
+                ForEach(chats) { chat in
+                    NavigationLink(value: chat) {
+                        ChatListRow(chat: chat, showUnread: true)
+                    }
+                }
+                if query.isEmpty {
+                    Button("Загрузить ещё") { Task { await run { try await account.moreChats(archived: archived) } } }
+                        .font(.footnote)
+                }
+                if chats.isEmpty {
+                    Text(account.connection == "connectionStateReady" ? "Чаты не найдены" : account.connectionStatus.title)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .listStyle(.plain)
+        .searchable(text: $query, prompt: "Поиск по чатам или @username")
+        .onChange(of: query) { _, _ in found = nil }
+        .navigationTitle(archived ? "Архив" : "Чаты")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(for: ChatSummary.self) { chat in
+            ChatScreen(account: account, initialChat: chat)
+        }
+        .task(id: query) {
+            knownSearch = []
+            let term = TextSafety.clean(query).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !term.isEmpty else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(200))
+                try? await account.listChats(archived: true)
+                try Task.checkCancellation()
+                let matches = try await account.searchKnownChats(term)
+                try Task.checkCancellation()
+                knownSearch = matches
+            } catch {}
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    network = true
+                } label: {
+                    Image(systemName: account.connectionStatus.icon)
+                }
+                .accessibilityLabel("Подключение")
+                .accessibilityValue(account.connectionStatus.title)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button("Локальная история", systemImage: "clock.arrow.circlepath") { history = true }
+                } label: {
+                    Label("Список чатов", systemImage: "ellipsis.circle")
+                }
+            }
+        }
+        .task(id: archived) { await run { try await account.listChats(archived: archived) } }
+        .task { try? await account.refreshStories() }
+        .refreshable {
+            await run { try await account.moreChats(archived: archived) }
+            if !archived { try? await account.refreshStories() }
+        }
+        .sheet(item: $postStories) { StoryChooser(account: account, source: $0) }
+        .sheet(isPresented: $history) { HistoryScreen(account: account) }
+        .sheet(isPresented: $network) { ProxyScreen(hub: hub) }
+        .alert("Чаты", isPresented: isPresent($error)) { Button("ОК", role: .cancel) {} } message: { Text(error ?? "") }
+    }
+
+    private var storiesBar: some View {
+        ScrollView(.horizontal) {
+            HStack(alignment: .top, spacing: 14) {
+                ForEach(account.activeStories.values.sorted { $0.order > $1.order }) { story in
+                    Button {
+                        postStories = story
+                    } label: {
+                        VStack(spacing: 5) {
+                            Monogram(title: name(story.id), size: 44)
+                                .overlay(Circle().strokeBorder(.tint, lineWidth: 1.5))
+                            Text(name(story.id)).font(.caption2).lineLimit(1)
+                        }.frame(width: 62)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+        .scrollIndicators(.hidden)
+    }
+
+    private func name(_ id: Int64) -> String {
+        account.chats[id]?.title ?? account.people[id]?.name ?? "Истории"
+    }
+
+    private func run(_ action: () async throws -> Void) async {
+        do { try await action() }
+        catch is CancellationError {}
+        catch { self.error = error.localizedDescription }
+    }
+}
+
+struct Monogram: View {
+    let title: String
+    var size: CGFloat = 40
+
+    var body: some View {
+        Text(String(title.prefix(1)).uppercased())
+            .font(.system(size: size * 0.39, weight: .semibold))
+            .foregroundStyle(.primary)
+            .frame(width: size, height: size)
+            .background(.tint.opacity(0.13), in: Circle())
+            .accessibilityHidden(true)
+    }
+}
+
+struct ChatListRow: View {
+    let chat: ChatSummary
+    let showUnread: Bool
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Monogram(title: chat.title)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(chat.title.isEmpty ? "Чат" : chat.title).font(.body.weight(.medium)).lineLimit(1)
+                if !chat.preview.isEmpty {
+                    Text(chat.preview).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            if showUnread && chat.hasUnread {
+                Text(chat.unread > 0 ? chat.unread.formatted() : "•")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .padding(.horizontal, 7).padding(.vertical, 4)
+                    .background(.tint.opacity(0.12), in: Capsule())
+                    .accessibilityLabel(chat.unread > 0 ? "Непрочитанных \(chat.unread)" : "Чат отмечен непрочитанным")
+            }
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+    }
+}
+
+struct ChatScreen: View {
+    @Environment(AccountHub.self) private var hub
+    let account: TelegramAccount
+    let initialChat: ChatSummary
+
+    private struct ProfileTarget: Identifiable { let id: Int64 }
+
+    @State private var replyTo: ReplyTarget?
+    @FocusState private var composing: Bool
+    @State private var loading = true
+    @State private var sending = false
+    @State private var sendError: String?
+    @State private var error: String?
+    @State private var stories: ActiveStories?
+    @State private var history = false
+    @State private var copy: ChatMessage?
+    @State private var profile: ProfileTarget?
+    @State private var menu = false
+    @State private var confirmRead = false
+    @State private var markingRead = false
+    @State private var searching = false
+    @State private var searchJump: Int64?
+    @State private var botPanel: BotPanel?
+    @State private var botResponse: String?
+    @State private var usingBotButton = false
+    @State private var loadingOlder = false
+
+    private var chat: ChatSummary { account.chats[initialChat.id] ?? initialChat }
+    private var draft: String { account.drafts.text(for: chat.id) }
+
+    var body: some View {
+        let visibleHistory = Dictionary(uniqueKeysWithValues: account.messages.map { ($0.id, $0) })
+        ScrollViewReader { reader in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if !loading && !account.messages.isEmpty {
+                        Button("Сообщения раньше") {
+                            Task {
+                                guard let first = account.messages.first else { return }
+                                loadingOlder = true
+                                defer { loadingOlder = false }
+                                await run { try await account.loadHistory(chat, before: first.id) }
+                            }
+                        }
+                        .font(.footnote)
+                        .disabled(loadingOlder)
+                        .frame(maxWidth: .infinity)
+                    }
+                    if loading && account.messages.isEmpty { ProgressView().frame(maxWidth: .infinity) }
+                    ForEach(account.messages) { message in
+                        let original = message.reply?.sameChatMessageID.flatMap { visibleHistory[$0] }
+                        messageRow(message, original: original) { id in
+                            reader.scrollTo(id, anchor: .center)
+                        }
+                        .id(message.id)
+                        .onAppear {
+                            if profile == nil { account.viewed(message) }
+                        }
+                    }
+                    Color.clear.frame(height: 1).id("tail")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
+            .defaultScrollAnchor(.bottom)
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: account.messages.last?.id) { previous, last in
+                if let last, previous.map({ last > $0 }) ?? true {
+                    reader.scrollTo("tail", anchor: .bottom)
+                }
+            }
+            .onChange(of: searching) { _, isSearching in
+                if !isSearching, let id = searchJump {
+                    reader.scrollTo(id, anchor: .center)
+                    searchJump = nil
+                }
+            }
+            .refreshable { await run { try await account.loadHistory(chat, before: 0) } }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { if !chat.isChannel { composer } }
+        .navigationTitle(chat.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarVisibility(.hidden, for: .tabBar)
+        .toolbar {
+            if chat.peerID > 0 {
+                ToolbarItem(placement: .principal) {
+                    Button { profile = ProfileTarget(id: chat.peerID) } label: {
+                        VStack(spacing: 2) {
+                            Text(chat.title).font(.headline).lineLimit(1)
+                            if let mutuality = account.people[chat.peerID]?.mutuality {
+                                Text(mutuality).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Открывает профиль собеседника")
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Поиск по сообщениям", systemImage: "magnifyingglass") { searching = true }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Действия с чатом", systemImage: "ellipsis.circle") { menu = true }
+            }
+        }
+        .confirmationDialog("Чат", isPresented: $menu, titleVisibility: .hidden) {
+            Button("Истории чата") {
+                Task {
+                    await run { stories = try await account.stories(in: chat.id) }
+                }
+            }
+            Button("Локальная история") { history = true }
+            if chat.hasUnread, chat.autoDelete == 0, !markingRead {
+                Button("Отметить чат прочитанным") { confirmRead = true }
+            }
+            if chat.peerID != 0 {
+                Button("Профиль собеседника") { profile = ProfileTarget(id: chat.peerID) }
+                Button("ID собеседника \(chat.peerID)") { UIPasteboard.general.setItems(
+                    [["public.utf8-plain-text": String(chat.peerID)]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)]
+                ) }
+            }
+            Button("ID чата \(chat.id)") { UIPasteboard.general.setItems(
+                [["public.utf8-plain-text": String(chat.id)]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)]
+            ) }
+        }
+        .confirmationDialog("Отметить чат прочитанным?", isPresented: $confirmRead, titleVisibility: .visible) {
+            Button("Отметить прочитанным") {
+                markingRead = true
+                Task {
+                    defer { markingRead = false }
+                    await run { try await account.markChatRead(chat) }
+                }
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Arivelna отправит Telegram отметку о прочтении для «\(chat.title)». Ghost Mode останется включённым, если он включён сейчас.")
+        }
+        .task(id: chat.id) {
+            defer { loading = false }
+            await run { try await account.enterChat(chat) }
+        }
+        .onDisappear { account.leaveChat(chat.id) }
+        .sheet(item: $stories) { StoryChooser(account: account, source: $0) }
+        .sheet(isPresented: $history) { HistoryScreen(account: account, chatID: chat.id) }
+        .sheet(isPresented: $searching) {
+            LocalChatSearchScreen(account: account, chat: chat) { id in
+                searchJump = id
+                searching = false
+            }
+        }
+        .sheet(item: $botPanel) { panel in
+            BotPanelScreen(account: account, chat: chat, panel: panel) { text in
+                botPanel = nil
+                switch panel {
+                case .commands:
+                    account.drafts.set(text, for: chat.id)
+                    composing = true
+                case .keyboard:
+                    Task { await run { try await account.sendText(text, to: chat.id) } }
+                }
+            }
+        }
+        .sheet(item: $copy) { CopyScreen(account: account, message: $0) }
+        .alert("Ответ бота", isPresented: isPresent($botResponse)) {
+            Button("ОК", role: .cancel) {}
+        } message: { Text(verbatim: botResponse ?? "") }
+        .sheet(item: $profile) { InterlocutorProfileScreen(account: account, userID: $0.id) }
+        .alert("Чат", isPresented: isPresent($error)) {
+            Button("ОК", role: .cancel) {}
+        } message: { Text(error ?? "") }
+    }
+
+    private func messageRow(_ message: ChatMessage, original: ChatMessage?, jump: @escaping (Int64) -> Void) -> some View {
+        let target = chat.isChannel ? nil : ReplyTarget(message)
+        return HStack {
+            if message.outgoing { Spacer(minLength: 32) }
+            VStack(alignment: .leading, spacing: 6) {
+                if !message.outgoing, let name = account.people[message.senderID]?.name, chat.peerID == 0 {
+                    Button(name) { profile = ProfileTarget(id: message.senderID) }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Открывает профиль отправителя")
+                }
+                if message.reply != nil {
+                    if let original, !original.ephemeral {
+                        Button { jump(original.id) } label: {
+                            replyExcerpt(title: author(of: original), text: original.preview)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Переходит к исходному сообщению")
+                    } else {
+                        replyExcerpt(title: "Ответ на сообщение", text: nil)
+                    }
+                }
+                Text(verbatim: message.preview).font(.body).textSelection(.enabled)
+                if !message.ephemeral, !message.failed, !message.pending,
+                   let keyboard = message.botKeyboard, keyboard.isInline {
+                    BotKeyboardRows(keyboard: keyboard) { button in
+                        usingBotButton = true
+                        Task {
+                            defer { usingBotButton = false }
+                            await run {
+                                let response = try await account.pressBotButton(button, on: message)
+                                if !response.isEmpty { botResponse = response }
+                            }
+                        }
+                    }
+                    .disabled(usingBotButton)
+                }
+                HStack(spacing: 5) {
+                    if message.edit > 0 { Text("Изменено") }
+                    Text(message.date, style: .time)
+                    if message.pending { Image(systemName: "clock").accessibilityLabel("Отправляется") }
+                }
+                .font(.caption2).foregroundStyle(.secondary)
+                if message.failed {
+                    Label(message.failureDescription ?? "Сообщение не отправлено.", systemImage: "exclamationmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(message.outgoing ? Color.accentColor.opacity(0.14) : Color(uiColor: .secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 14))
+            .contextMenu {
+                if let target {
+                    Button("Ответить", systemImage: "arrowshape.turn.up.left") { startReply(target) }
+                }
+                if message.senderID > 0, message.senderID != account.myUserID, chat.peerID == 0 {
+                    Button("Профиль отправителя", systemImage: "person.crop.circle") { profile = ProfileTarget(id: message.senderID) }
+                }
+                if message.canArchive {
+                    Button("Отправить копию текста", systemImage: "arrowshape.turn.up.right") { copy = message }
+                }
+            }
+            if !message.outgoing { Spacer(minLength: 32) }
+        }
+        .modifier(SwipeToReply(enabled: target != nil) {
+            if let target { startReply(target) }
+        })
+    }
+
+    private var composer: some View {
+        VStack(spacing: 6) {
+            composerIdentity
+            if account.drafts.hasStorageError {
+                Label("Не удалось сохранить черновик на iPhone.", systemImage: "exclamationmark.circle")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let replyTo {
+                let original = account.messages.first { $0.id == replyTo.messageID && !$0.ephemeral }
+                HStack(spacing: 12) {
+                    replyExcerpt(title: original.map { "Ответ · \(author(of: $0))" } ?? "Ответ на сообщение", text: original?.preview)
+                    Spacer(minLength: 0)
+                    Button("Отменить ответ", systemImage: "xmark") { self.replyTo = nil }
+                        .labelStyle(.iconOnly)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .padding(.horizontal, 4)
+            }
+            if let sendError {
+                HStack(alignment: .top, spacing: 10) {
+                    Label(sendError, systemImage: "exclamationmark.circle")
+                        .font(.footnote)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button("Скрыть ошибку", systemImage: "xmark") { self.sendError = nil }
+                        .labelStyle(.iconOnly)
+                        .font(.footnote)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+                .padding(.top, 4)
+            }
+            HStack(alignment: .bottom, spacing: 9) {
+                if account.people[chat.peerID]?.isBot == true {
+                    Button("Команды бота", systemImage: "command") { botPanel = .commands }
+                        .labelStyle(.iconOnly)
+                        .frame(width: 40, height: 40)
+                }
+                if chat.replyKeyboardMessageID != nil {
+                    Button("Кнопки бота", systemImage: "keyboard") { botPanel = .keyboard }
+                        .labelStyle(.iconOnly)
+                        .frame(width: 40, height: 40)
+                }
+                TextField("Сообщение", text: Binding(get: { draft }, set: { text in
+                    let cleaned = TextSafety.clean(text)
+                    account.drafts.set(cleaned, for: chat.id)
+                    account.draftChanged(in: chat.id, isEmpty: cleaned.isEmpty)
+                }), axis: .vertical)
+                    .focused($composing)
+                    .lineLimit(1...4)
+                    .padding(.horizontal, 11).padding(.vertical, 9)
+                    .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
+                Button("Отправить", systemImage: "arrow.up.circle.fill") {
+                    let text = draft
+                    let target = replyTo
+                    sending = true
+                    sendError = nil
+                    Task {
+                        defer { sending = false }
+                        do {
+                            try await account.sendText(text, to: chat.id, replyTo: target)
+                            if draft == text {
+                                account.drafts.set("", for: chat.id)
+                                account.drafts.flush()
+                                account.draftChanged(in: chat.id, isEmpty: true)
+                            }
+                            if replyTo == target { replyTo = nil }
+                        } catch is CancellationError {
+                        } catch {
+                            sendError = error.localizedDescription
+                        }
+                    }
+                }
+                .labelStyle(.iconOnly)
+                .font(.title2)
+                .frame(width: 36, height: 40)
+                .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(.bar)
+    }
+
+    private var composerIdentity: some View {
+        let label = hub.accounts.firstIndex(where: { $0.id == account.id }).map { "Аккаунт \($0 + 1)" } ?? "Текущий аккаунт"
+        let name = account.displayName.isEmpty ? label : account.displayName
+        let subtitle = account.me?.username.map { "@\($0)" } ?? (name == label ? nil : label)
+        return HStack(spacing: 6) {
+            Monogram(title: name, size: 20)
+            Text(name).font(.caption.weight(.medium)).lineLimit(1)
+            if let subtitle {
+                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Отправка от имени \(name)\(subtitle.map { ", \($0)" } ?? "")")
+    }
+
+    private func startReply(_ target: ReplyTarget) {
+        replyTo = target
+        sendError = nil
+        composing = true
+    }
+
+    private func author(of message: ChatMessage) -> String {
+        message.outgoing ? "Вы" : account.people[message.senderID]?.name ?? chat.title
+    }
+
+    private func replyExcerpt(title: String, text: String?) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: "arrowshape.turn.up.left").accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).fontWeight(.semibold).lineLimit(1)
+                if let text { Text(String(text.prefix(180))).lineLimit(1) }
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.vertical, 3)
+    }
+
+    private func run(_ action: () async throws -> Void) async {
+        do { try await action() }
+        catch is CancellationError {}
+        catch { self.error = error.localizedDescription }
+    }
+}
+
+private struct LocalChatSearchScreen: View {
+    @Environment(\.dismiss) private var dismiss
+    let account: TelegramAccount
+    let chat: ChatSummary
+    let jump: (Int64) -> Void
+    @State private var query = ""
+    @State private var completedQuery: String?
+    @State private var matches: [ChatMessage] = []
+
+    var body: some View {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        NavigationStack {
+            List {
+                Section {
+                    TextField("Слово или фраза", text: $query)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                } footer: {
+                    Text("Поиск на iPhone по сообщениям, загруженным в открытом чате.")
+                }
+                if !term.isEmpty {
+                    if completedQuery != term {
+                        ProgressView().accessibilityLabel("Идёт поиск")
+                    } else if matches.isEmpty {
+                        Text("Совпадений нет").foregroundStyle(.secondary)
+                    } else {
+                        Section("Найдено \(matches.count)") {
+                            ForEach(matches) { message in
+                                NavigationLink {
+                                    List {
+                                        Text(verbatim: message.displayText).textSelection(.enabled)
+                                        if account.messages.contains(where: { $0.chatID == chat.id && $0.id == message.id }) {
+                                            Button("Показать в чате") { jump(message.id) }
+                                        }
+                                    }
+                                    .navigationTitle(message.date.formatted(.dateTime.day().month().hour().minute()))
+                                    .navigationBarTitleDisplayMode(.inline)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(verbatim: message.displayText).lineLimit(3)
+                                        Text(message.date, format: .dateTime.day().month().hour().minute())
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Поиск в чате")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
+        }
+        .task(id: term) {
+            completedQuery = nil
+            matches = []
+            guard !term.isEmpty else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+                try Task.checkCancellation()
+            } catch {
+                return
+            }
+            matches = account.searchLocal(term, in: chat)
+            completedQuery = term
+        }
+    }
+}
+
+private struct SwipeToReply: ViewModifier {
+    let enabled: Bool
+    let reply: () -> Void
+    @GestureState private var offset: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .offset(x: offset)
+            .overlay(alignment: .trailing) {
+                if offset < -28 {
+                    Image(systemName: "arrowshape.turn.up.left")
+                        .foregroundStyle(.secondary)
+                        .padding(.trailing, 9)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 15, coordinateSpace: .global)
+                    .updating($offset) { value, offset, _ in
+                        if isLeftSwipe(value.translation) { offset = max(-58, value.translation.width) }
+                    }
+                    .onEnded { value in
+                        if isLeftSwipe(value.translation), value.translation.width <= -50 { reply() }
+                    },
+                isEnabled: enabled
+            )
+    }
+
+    private func isLeftSwipe(_ translation: CGSize) -> Bool {
+        -translation.width > abs(translation.height) * 1.5
+    }
+}
+
+func isPresent(_ value: Binding<String?>) -> Binding<Bool> {
+    Binding(get: { value.wrappedValue != nil }, set: { if !$0 { value.wrappedValue = nil } })
+}
