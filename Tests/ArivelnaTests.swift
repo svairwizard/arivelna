@@ -6,19 +6,19 @@ import UIKit
 
 @MainActor
 final class ArivelnaTests: XCTestCase {
-    func testDefaultGhostPolicyAndEditableDeviceProfile() {
-        var ghost = GhostSettings()
-        for request in ["openStory", "closeStory", "viewMessages", "openMessageContent", "sendMessageViewMetrics", "sendChatAction"] {
-            XCTAssertFalse(ghost.permits(request))
+    func testFixedActivityPolicyAndEditableDeviceProfile() {
+        for request in ["openStory", "closeStory", "viewMessages", "openMessageContent", "sendMessageViewMetrics",
+                        "sendChatAction", "openChat", "readAllChatMentions", "readChatList", "toggleChatIsMarkedAsUnread"] {
+            XCTAssertFalse(ActivityPolicy.allows(td(request)), request)
         }
-        XCTAssertTrue(ghost.permits("getStory"))
-        XCTAssertTrue(ghost.permits("getChatHistory"))
-        XCTAssertTrue(ghost.permits("downloadFile"))
-        ghost.hideStories = false
-        XCTAssertTrue(ghost.permits("openStory"))
-        XCTAssertFalse(ghost.permits("viewMessages"))
-        ghost.enable()
-        XCTAssertFalse(ghost.permits("openStory"))
+        for request in ["getStory", "getChatHistory", "downloadFile", "searchPublicChat", "getMessageLinkInfo"] {
+            XCTAssertTrue(ActivityPolicy.allows(td(request)), request)
+        }
+        for online in [false, true] {
+            let option = td("optionValueBoolean", ["value": online])
+            XCTAssertEqual(ActivityPolicy.allows(td("setOption", ["name": "online", "value": option])), !online)
+        }
+        XCTAssertFalse(ActivityPolicy.allows(td("setOption", ["name": "online"])))
 
         var profile = DeviceProfile()
         XCTAssertEqual(profile.parameters["device_model"] as? String, "iPhone 14 Pro Max")
@@ -311,24 +311,16 @@ final class ArivelnaTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: firstFile.path))
     }
 
-    func testLocalSearchAndManualReadAvoidEphemeralContent() {
+    func testLocalSearchAvoidsEphemeralContent() {
         var raw = td("message", [
             "id": 10, "chat_id": 11, "date": 103,
             "content": td("messageText", ["text": TDObject.formattedText("Старое Сообщение")])
         ])
         let ordinary = ChatMessage(raw, chat: nil)
         XCTAssertTrue(ordinary.matchesLocalSearch("сообщение"))
-        XCTAssertTrue(ordinary.canAnchorManualRead)
         raw["self_destruct_type"] = td("messageSelfDestructTypeImmediately")
         let ephemeral = ChatMessage(raw, chat: nil)
         XCTAssertFalse(ephemeral.matchesLocalSearch("сообщение"))
-        XCTAssertFalse(ephemeral.canAnchorManualRead)
-        raw["self_destruct_type"] = nil
-        raw["content"] = td("messageStory")
-        XCTAssertFalse(ChatMessage(raw, chat: nil).canAnchorManualRead)
-        raw["content"] = td("messageText", ["link_preview": td("linkPreview", ["type": td("linkPreviewTypeStory")])])
-        XCTAssertFalse(ChatMessage(raw, chat: nil).canAnchorManualRead)
-        XCTAssertFalse(GhostSettings().permits("viewMessages"))
     }
 
     func testTextAndBotActionsKeepUnicodeButIgnoreCustomEmojiAndWebApps() throws {
@@ -380,14 +372,15 @@ final class ArivelnaTests: XCTestCase {
         XCTAssertNil(list.nextPostedID)
     }
 
-    func testProfileStoryIsHiddenIndependentlyOfAccountSetting() {
-        var ghost = GhostSettings()
-        ghost.hideStories = false
-        XCTAssertTrue(StoryViewing.hidden.hidesView(ghost))
-        XCTAssertFalse(StoryViewing.accountDefault.hidesView(ghost))
-        ghost.hideStories = true
-        XCTAssertTrue(StoryViewing.hidden.hidesView(ghost))
-        XCTAssertTrue(StoryViewing.accountDefault.hidesView(ghost))
+    func testLegacyAccountKeepsArchiveButDropsActivitySwitches() throws {
+        let data = try JSONEncoder().encode(AccountSettings())
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? TDObject)
+        old["ghost"] = ["hideStories": false, "hideOnline": false, "hideTyping": false,
+                        "hideRead": false, "retainHistory": true]
+        let restored = try JSONDecoder().decode(AccountSettings.self, from: JSONSerialization.data(withJSONObject: old))
+        XCTAssertEqual(restored.archiveSettings.scope, .all)
+        let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(restored)) as? TDObject)
+        XCTAssertEqual(saved["ghost"] as? [String: Bool], ["retainHistory": true])
     }
 
     func testAvatarReadsOnlySmallProfileAndChatPhotos() {

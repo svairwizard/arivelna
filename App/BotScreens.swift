@@ -15,8 +15,12 @@ struct BotKeyboardRows: View {
                 ScrollView(.horizontal) {
                     HStack(spacing: 4) {
                         ForEach(Array(row.enumerated()), id: \.offset) { _, button in
-                            Button { choose(button) } label: { Text(verbatim: button.title).lineLimit(2) }
-                                .buttonStyle(.bordered)
+                            if case .telegram(let link) = button.action {
+                                TelegramLinkButton(link: link).buttonStyle(.bordered)
+                            } else {
+                                Button { choose(button) } label: { Text(verbatim: button.title).lineLimit(2) }
+                                    .buttonStyle(.bordered)
+                            }
                         }
                     }
                 }

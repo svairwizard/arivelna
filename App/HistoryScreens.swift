@@ -93,7 +93,7 @@ private struct HistoryRecordScreen: View {
     var body: some View {
         List {
             Section(record.removed ? "Удалённое сообщение" : "Последняя версия") {
-                Text(record.message.preview).textSelection(.enabled)
+                TelegramLinkText(record.message.preview).textSelection(.enabled)
                 if record.message.canArchive {
                     Button("Отправить копию текста", systemImage: "arrowshape.turn.up.right") { copy = true }
                 }
@@ -101,7 +101,7 @@ private struct HistoryRecordScreen: View {
             if !record.versions.isEmpty {
                 Section("Ранее") {
                     ForEach(Array(record.versions.reversed().enumerated()), id: \.offset) { _, version in
-                        Text(TextSafety.clean(version).isEmpty ? "Без текста" : TextSafety.clean(version)).textSelection(.enabled)
+                        TelegramLinkText(TextSafety.clean(version).isEmpty ? "Без текста" : TextSafety.clean(version)).textSelection(.enabled)
                     }
                 }
             }

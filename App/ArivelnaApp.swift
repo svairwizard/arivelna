@@ -26,6 +26,7 @@ struct ArivelnaApp: App {
                 }
             }
             .privacySensitive()
+            .environment(\.openURL, OpenURLAction { _ in .discarded })
             .overlay {
                 if phase != .active {
                     Rectangle().fill(.background)
@@ -199,9 +200,7 @@ private struct APISetupScreen: View {
                 TextField("API ID", text: $apiID).keyboardType(.numberPad)
                 SecureField("API hash", text: $apiHash)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
-                if let url = URL(string: "https://my.telegram.org/apps") {
-                    Link("Открыть настройки API Telegram", destination: url)
-                }
+                Text(verbatim: "Получить ключи можно на my.telegram.org/apps").font(.footnote).foregroundStyle(.secondary)
             } header: {
                 Text("Приложение Telegram")
             } footer: {
@@ -288,7 +287,7 @@ private struct LoginScreen: View {
                     }
                     Text("Проверьте раздел «Устройства» в официальном Telegram. Если отключение было ошибочным, сообщите об этом через уведомление Telegram или обратитесь в поддержку.")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Link("Поддержка Telegram", destination: URL(string: "https://telegram.org/support")!)
+                    Text(verbatim: "telegram.org/support").font(.footnote).foregroundStyle(.secondary)
                 case "authorizationStateWaitPhoneNumber":
                     TextField("+", text: $input).keyboardType(.phonePad).textContentType(.telephoneNumber)
                         .accessibilityLabel("Номер телефона с кодом страны")
@@ -301,9 +300,7 @@ private struct LoginScreen: View {
                     TextField("Электронная почта", text: $input).keyboardType(.emailAddress).textContentType(.emailAddress)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                 case "authorizationStateWaitOtherDeviceConfirmation":
-                    if let link = URL(string: account.authorizationDetail), link.scheme == "tg" {
-                        Link("Подтвердить в Telegram", destination: link)
-                    }
+                    Text("Подтвердите вход в Telegram на другом устройстве.")
                 case "authorizationStateWaitPremiumPurchase":
                     Text("Telegram требует платную проверку для этого входа. Покупки в Arivelna недоступны.")
                 case "authorizationStateWaitRegistration":
@@ -385,19 +382,6 @@ private struct SettingsScreen: View {
                                 Label("Конфиденциальность", systemImage: "lock.shield")
                             }
                         }
-                    }
-                    Section("Режим призрака") {
-                        Button("Включить всё", systemImage: "moon") {
-                            var settings = account.settings.ghost
-                            settings.enable()
-                            perform { try account.changeGhost(settings) }
-                        }.disabled(account.settings.ghost.enabled && account.settings.ghost.returnOffline)
-                        ghost("Скрывать прочтение", account, \.hideRead)
-                        ghost("Скрывать просмотры историй", account, \.hideStories)
-                        ghost("Скрывать статус «в сети»", account, \.hideOnline)
-                        ghost("Скрывать набор и действия", account, \.hideActions)
-                        ghost("Отправлять офлайн после действий", account, \.returnOffline)
-                        ghost("Напоминать перед открытием истории", account, \.warnBeforeStory)
                     }
                     Section {
                         Picker("Сохранять", selection: Binding(get: { account.archiveSettings.scope }, set: { scope in
@@ -485,14 +469,6 @@ private struct SettingsScreen: View {
                 }
             }
         }
-    }
-
-    private func ghost(_ title: String, _ account: TelegramAccount, _ field: WritableKeyPath<GhostSettings, Bool>) -> some View {
-        Toggle(title, isOn: Binding(get: { account.settings.ghost[keyPath: field] }, set: { value in
-            var settings = account.settings.ghost
-            settings[keyPath: field] = value
-            perform { try account.changeGhost(settings) }
-        }))
     }
 
     private func perform(_ action: () throws -> Void) {

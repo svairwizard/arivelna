@@ -79,10 +79,12 @@ struct TelegramError: LocalizedError {
 }
 
 enum ClientError: LocalizedError {
-    case reactionUnavailable, unavailable, timeout, invalidResponse, oversized, unsupportedMedia, protectedContent, proxyUnavailable, replyUnavailable, manualReadUnavailable, storyDownloadIncomplete
+    case missingLinkTarget, inviteUnavailable, reactionUnavailable, unavailable, timeout, invalidResponse, oversized, unsupportedMedia, protectedContent, proxyUnavailable, replyUnavailable, storyDownloadIncomplete
 
     var errorDescription: String? {
         switch self {
+        case .missingLinkTarget: "Сообщение удалено или у этого аккаунта нет доступа к нему."
+        case .inviteUnavailable: "Чат пока недоступен. Клиент не вступает в группы по приглашению автоматически."
         case .reactionUnavailable: "Эта реакция недоступна для сообщения."
         case .unavailable: "Подключение к аккаунту недоступно."
         case .timeout: "Telegram долго не отвечает. Проверьте соединение перед повтором."
@@ -93,7 +95,25 @@ enum ClientError: LocalizedError {
         case .storyDownloadIncomplete: "Telegram не закончил загрузку файла. Попробуйте ещё раз."
         case .proxyUnavailable: "Не удалось включить защищённое подключение. Проверьте параметры MTProto-прокси. Прямое подключение отключено."
         case .replyUnavailable: "Исходное сообщение недоступно для ответа. Можно отменить ответ и отправить текст отдельно."
-        case .manualReadUnavailable: "Для этого чата сейчас недоступна ручная отметка прочтения."
+        }
+    }
+}
+
+enum ActivityPolicy {
+    // All clients, including direct ask/post callers, pass this boundary.
+    static func allows(_ request: TDObject) -> Bool {
+        switch request.type {
+        case "viewMessages", "openMessageContent", "sendMessageViewMetrics", "sendChatAction",
+             "openStory", "closeStory", "openChat", "readChatList", "readBusinessMessage",
+             "toggleChatIsMarkedAsUnread", "setDirectMessagesChatTopicIsMarkedAsUnread",
+             "readNewsfeed", "sendNewsfeedEvent", "viewSponsoredChat", "viewVideoMessageAdvertisement",
+             "viewNewsfeedSponsoredMessage", "openWebApp", "openWebAppMessage", "openLoginUrl":
+            return false
+        case "setOption" where request.string("name") == "online":
+            let option = request.object("value")
+            return option.type == "optionValueBoolean" && (option["value"] as? Bool) == false
+        default:
+            return !request.type.hasPrefix("readAll")
         }
     }
 }
@@ -132,13 +152,14 @@ final class TDTransport {
     }
 
     func post(_ client: Int32, _ request: TDObject) {
-        guard handlers[client] != nil,
+        guard ActivityPolicy.allows(request), handlers[client] != nil,
               let data = try? JSONSerialization.data(withJSONObject: request),
               let json = String(data: data, encoding: .utf8) else { return }
         json.withCString { td_send(client, $0) }
     }
 
     func ask(_ client: Int32, _ request: TDObject, seconds: Int = 25) async throws -> TDObject {
+        guard ActivityPolicy.allows(request) else { throw ClientError.unavailable }
         let tag = UUID().uuidString
         let data: Data = try await withTaskCancellationHandler {
             try Task.checkCancellation()

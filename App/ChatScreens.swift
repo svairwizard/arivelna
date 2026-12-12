@@ -14,7 +14,12 @@ struct ChatListScreen: View {
     @State private var network = false
     @State private var error: String?
 
-    private var term: String { ChatSearch.term(query) }
+    private var pastedURL: String? {
+        let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.contains("://") || value.lowercased().hasPrefix("t.me/") ? value : nil
+    }
+
+    private var term: String { pastedURL == nil ? ChatSearch.term(query) : "" }
 
     private var chats: [ChatSummary] {
         let term = self.term
@@ -35,7 +40,7 @@ struct ChatListScreen: View {
     }
 
     var body: some View {
-        let rows = chats
+        let rows = pastedURL == nil ? chats : []
         let upcoming = query.isEmpty ? Array(rows.prefix(RecentPages.limit).map(\.id)) : []
         List {
             if query.isEmpty {
@@ -49,6 +54,13 @@ struct ChatListScreen: View {
                 }
             }
             Section {
+                if let pastedURL {
+                    if let link = TelegramLink(pastedURL) {
+                        TelegramLinkButton(link: link)
+                    } else {
+                        Text("Ссылка не поддерживается").foregroundStyle(.secondary)
+                    }
+                }
                 ForEach(rows) { chat in
                     NavigationLink(value: chat) {
                         ChatListRow(account: account, chat: chat, showUnread: true, searching: !term.isEmpty)
@@ -62,7 +74,7 @@ struct ChatListScreen: View {
                     ProgressView("Поиск в Telegram…").font(.footnote)
                 } else if let searchError {
                     Text(searchError).font(.footnote).foregroundStyle(.secondary)
-                } else if rows.isEmpty {
+                } else if rows.isEmpty && pastedURL == nil {
                     Text(account.connection == "connectionStateReady" ? "Чаты не найдены" : account.connectionStatus.title)
                         .foregroundStyle(.secondary)
                 }
@@ -121,9 +133,10 @@ struct ChatListScreen: View {
             await run { try await account.moreChats(archived: archived) }
             if !archived { try? await account.refreshStories() }
         }
-        .sheet(item: $postStories) { StoryChooser(account: account, source: $0) }
+        .sheet(item: $postStories) { StoryViewer(account: account, source: $0) }
         .sheet(isPresented: $history) { HistoryScreen(account: account) }
         .sheet(isPresented: $network) { ProxyScreen(hub: hub) }
+        .telegramNavigation(account: account) { postStories = nil; history = false }
         .alert("Чаты", isPresented: isPresent($error)) { Button("ОК", role: .cancel) {} } message: { Text(error ?? "") }
     }
 
@@ -265,6 +278,8 @@ struct ChatScreen: View {
     @Environment(AccountHub.self) private var hub
     let account: TelegramAccount
     let initialChat: ChatSummary
+    var linkedMessageID: Int64? = nil
+    @State private var chatOwner = UUID()
 
     private struct ProfileTarget: Identifiable { let id: Int64 }
 
@@ -278,9 +293,7 @@ struct ChatScreen: View {
     @State private var history = false
     @State private var copy: ChatMessage?
     @State private var profile: ProfileTarget?
-    @State private var menu = false
-    @State private var confirmRead = false
-    @State private var markingRead = false
+    @State private var profileChannel: ChatSummary?
     @State private var searching = false
     @State private var searchJump: Int64?
     @State private var botPanel: BotPanel?
@@ -332,47 +345,18 @@ struct ChatScreen: View {
                 Button("Поиск по сообщениям", systemImage: "magnifyingglass") { searching = true }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button("Действия с чатом", systemImage: "ellipsis.circle") { menu = true }
-            }
-        }
-        .confirmationDialog("Чат", isPresented: $menu, titleVisibility: .hidden) {
-            Button("Истории чата") {
-                Task {
-                    await run { stories = try await account.stories(in: chat.id) }
+                Menu("Действия с чатом", systemImage: "ellipsis.circle") {
+                    chatActions
                 }
             }
-            Button("Локальная история") { history = true }
-            if chat.hasUnread, chat.autoDelete == 0, !markingRead {
-                Button("Отметить чат прочитанным") { confirmRead = true }
-            }
-            if chat.peerID != 0 {
-                Button("Профиль собеседника") { profile = ProfileTarget(id: chat.peerID) }
-                Button("ID собеседника \(chat.peerID)") { UIPasteboard.general.setItems(
-                    [["public.utf8-plain-text": String(chat.peerID)]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)]
-                ) }
-            }
-            Button("ID чата \(chat.id)") { UIPasteboard.general.setItems(
-                [["public.utf8-plain-text": String(chat.id)]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)]
-            ) }
-        }
-        .confirmationDialog("Отметить чат прочитанным?", isPresented: $confirmRead, titleVisibility: .visible) {
-            Button("Отметить прочитанным") {
-                markingRead = true
-                Task {
-                    defer { markingRead = false }
-                    await run { try await account.markChatRead(chat) }
-                }
-            }
-            Button("Отмена", role: .cancel) {}
-        } message: {
-            Text("Arivelna отправит Telegram отметку о прочтении для «\(chat.title)». Ghost Mode останется включённым, если он включён сейчас.")
         }
         .task(id: chat.id) {
+            loading = true
             defer { loading = false }
-            await run { try await account.enterChat(chat) }
+            await run { try await account.enterChat(chat, owner: chatOwner, at: linkedMessageID) }
         }
-        .onDisappear { account.leaveChat(chat.id) }
-        .sheet(item: $stories) { StoryChooser(account: account, source: $0) }
+        .onDisappear { account.leaveChat(chat.id, owner: chatOwner) }
+        .sheet(item: $stories) { StoryViewer(account: account, source: $0) }
         .sheet(isPresented: $history) { HistoryScreen(account: account, chatID: chat.id) }
         .sheet(isPresented: $searching) {
             LocalChatSearchScreen(account: account, chat: chat) { id in
@@ -396,10 +380,45 @@ struct ChatScreen: View {
         .alert("Ответ бота", isPresented: isPresent($botResponse)) {
             Button("ОК", role: .cancel) {}
         } message: { Text(verbatim: botResponse ?? "") }
-        .sheet(item: $profile) { InterlocutorProfileScreen(account: account, userID: $0.id) }
+        .sheet(item: $profile) { target in
+            InterlocutorProfileScreen(account: account, userID: target.id) { channel in
+                profile = nil
+                profileChannel = channel
+            }
+        }
+        .navigationDestination(item: $profileChannel) { ChatScreen(account: account, initialChat: $0) }
+        .telegramNavigation(account: account) {
+            profile = nil
+            media = nil
+            stories = nil
+            history = false
+            composing = false
+        }
         .alert("Чат", isPresented: isPresent($error)) {
             Button("ОК", role: .cancel) {}
         } message: { Text(error ?? "") }
+    }
+
+    @ViewBuilder private var chatActions: some View {
+        Button("Истории чата") {
+            Task {
+                await run {
+                    let result = try await account.stories(in: chat.id)
+                    if result.stories.isEmpty { error = "Нет доступных историй" }
+                    else { stories = result }
+                }
+            }
+        }
+        Button("Локальная история") { history = true }
+        if chat.peerID != 0 {
+            Button("Профиль собеседника") { profile = ProfileTarget(id: chat.peerID) }
+            Button("ID собеседника \(chat.peerID)") { UIPasteboard.general.setItems(
+                [["public.utf8-plain-text": String(chat.peerID)]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)]
+            ) }
+        }
+        Button("ID чата \(chat.id)") { UIPasteboard.general.setItems(
+            [["public.utf8-plain-text": String(chat.id)]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)]
+        ) }
     }
 
     private var timeline: some View {
@@ -418,10 +437,13 @@ struct ChatScreen: View {
                         messageRow(message, original: original) { id in
                             reader.scrollTo(id, anchor: .center)
                         }
-                        .id(message.id)
-                        .onScrollVisibilityChange(threshold: 0.1) { visible in
-                            if visible && profile == nil && !account.settings.ghost.hideRead { account.viewed(message) }
+                        .overlay {
+                            if message.id == linkedMessageID {
+                                RoundedRectangle(cornerRadius: 14).stroke(.secondary, lineWidth: 1)
+                                    .allowsHitTesting(false)
+                            }
                         }
+                        .id(message.id)
                     }
                     Color.clear.frame(height: 1).id("tail")
                 }
@@ -448,7 +470,10 @@ struct ChatScreen: View {
                 await run { try await account.loadHistory(chat, before: first.id) }
             }
             .onChange(of: loading) { _, busy in
-                if !busy && nearBottom { reader.scrollTo("tail", anchor: .bottom) }
+                guard !busy else { return }
+                if let linkedMessageID {
+                    reader.scrollTo(linkedMessageID, anchor: .center)
+                } else if nearBottom { reader.scrollTo("tail", anchor: .bottom) }
             }
             .onChange(of: messages.last?.id) { previous, last in
                 guard !loadingOlder, !account.awayFromLatest, let last else { return }
@@ -535,10 +560,10 @@ struct ChatScreen: View {
                     Label("Просмотр недоступен из-за формата или размера", systemImage: "shield.slash")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                if !message.ephemeral, let formatted = message.formatted {
-                    Text(formatted).font(.body).textSelection(.enabled)
-                } else if message.attachment == nil || !message.text.isEmpty || message.ephemeral || message.failed || message.pending {
-                    Text(verbatim: message.preview).font(.body).textSelection(.enabled)
+                if message.attachment == nil || !message.text.isEmpty || message.ephemeral || message.failed || message.pending {
+                    TelegramLinkText(message.preview, formatted: message.ephemeral ? nil : message.formatted,
+                                     enabled: !message.ephemeral && message.allowsLinks)
+                        .font(.body).textSelection(.enabled)
                 }
                 if !message.reactions.isEmpty && message.canReact {
                     Button { reactionTarget = message } label: {
@@ -656,7 +681,6 @@ struct ChatScreen: View {
                 TextField("Сообщение", text: Binding(get: { draft }, set: { text in
                     let cleaned = TextSafety.clean(text)
                     account.drafts.set(cleaned, for: chat.id)
-                    account.draftChanged(in: chat.id, isEmpty: cleaned.isEmpty)
                 }), axis: .vertical)
                     .focused($composing)
                     .lineLimit(1...4)
@@ -675,7 +699,6 @@ struct ChatScreen: View {
                             if draft == text {
                                 account.drafts.set("", for: chat.id)
                                 account.drafts.flush()
-                                account.draftChanged(in: chat.id, isEmpty: true)
                             }
                             if replyTo == target { replyTo = nil }
                         } catch is CancellationError {
@@ -769,22 +792,16 @@ private struct LocalChatSearchScreen: View {
                     } else {
                         Section("Найдено \(matches.count)") {
                             ForEach(matches) { message in
-                                NavigationLink {
-                                    List {
-                                        Text(verbatim: message.displayText).textSelection(.enabled)
-                                        if account.messages.contains(where: { $0.chatID == chat.id && $0.id == message.id }) {
-                                            Button("Показать в чате") { jump(message.id) }
-                                        }
-                                    }
-                                    .navigationTitle(message.date.formatted(.dateTime.day().month().hour().minute()))
-                                    .navigationBarTitleDisplayMode(.inline)
-                                } label: {
+                                Button { jump(message.id) } label: {
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(verbatim: message.displayText).lineLimit(3)
                                         Text(message.date, format: .dateTime.day().month().hour().minute())
                                             .font(.caption).foregroundStyle(.secondary)
                                     }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
                     }

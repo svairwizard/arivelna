@@ -250,15 +250,15 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     let topic: MessageTopicReference?
     let reply: MessageReplyReference?
     var contentType = ""
-    var hasStoryPreview: Bool?
     var reactions = [BasicReaction]()
     var formatted: AttributedString?
+    var allowsLinks = false
     var attachment: DisplayMedia?
     var canReact: Bool { id > 0 && !ephemeral && !pending && !failed && chatID != 0 }
 
     private enum CodingKeys: String, CodingKey {
         case id, chatID, senderID, outgoing, timestamp, edit, text, ephemeral, pending, failed
-        case failureDescription, topic, reply, contentType, hasStoryPreview
+        case failureDescription, topic, reply, contentType
     }
 
     init(_ raw: TDObject, chat: ChatSummary?) {
@@ -295,12 +295,11 @@ struct ChatMessage: Identifiable, Codable, Hashable {
         default:
             text = content.bool("has_spoiler") ? "" : formatted.plainText
         }
-        self.formatted = ephemeral ? nil : SafeFormatting.render(formatted, text: text)
         attachment = nil
         contentType = content.type
-        let previewType = content.object("link_preview").object("type").type
-        hasStoryPreview = previewType == "linkPreviewTypeStory" || previewType == "linkPreviewTypeStoryAlbum" ? true : nil
         ephemeral = ephemeral || content.bool("is_secret") || content.type == "messagePaidMedia"
+        self.formatted = ephemeral ? nil : SafeFormatting.render(formatted, text: text)
+        allowsLinks = !ephemeral && formatted.string("text") == text && !text.isEmpty
         if !ephemeral, ["messagePhoto", "messageVideo"].contains(content.type) {
             attachment = DisplayMedia(content)
         }
@@ -334,23 +333,11 @@ struct ChatMessage: Identifiable, Codable, Hashable {
         !ephemeral && !pending && !failed && id > 0 && !displayText.isEmpty
     }
 
-    var canAnchorManualRead: Bool {
-        id > 0 && !ephemeral && !pending && !failed && contentType != "messageStory" && hasStoryPreview != true
-    }
-
     func matchesLocalSearch(_ query: String) -> Bool {
         !query.isEmpty && !ephemeral && displayText.localizedStandardContains(query)
     }
 
     var date: Date { Date(timeIntervalSince1970: TimeInterval(timestamp)) }
-}
-
-enum StoryViewing {
-    case accountDefault, hidden
-
-    func hidesView(_ ghost: GhostSettings) -> Bool {
-        self == .hidden || ghost.hideStories
-    }
 }
 
 struct StoryKey: Identifiable, Hashable {

@@ -16,7 +16,7 @@ struct BotCommand: Hashable {
 }
 
 struct BotButton: Hashable {
-    enum Action: Hashable { case sendText, callback(String) }
+    enum Action: Hashable { case sendText, callback(String), telegram(TelegramLink) }
 
     let title: String
     let action: Action
@@ -40,6 +40,10 @@ struct BotKeyboard: Hashable {
                 switch type.type {
                 case "keyboardButtonTypeText":
                     return BotButton(title: title, action: .sendText)
+                case "inlineKeyboardButtonTypeUrl":
+                    guard markup.type == "replyMarkupInlineKeyboard",
+                          let link = TelegramLink(type.string("url")) else { return nil }
+                    return BotButton(title: link.label, action: .telegram(link))
                 case "inlineKeyboardButtonTypeCallback":
                     let data = type.string("data")
                     guard data.utf8.count <= 88, let decoded = Data(base64Encoded: data),

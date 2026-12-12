@@ -103,7 +103,7 @@ struct MyProfileScreen: View {
                         AvatarView(account: account, title: user.name, photo: user.avatar, size: 64)
                         Text(user.name).font(.title2.weight(.semibold))
                         if let username = user.username {
-                            Text("@\(username)").foregroundStyle(.secondary).textSelection(.enabled)
+                            TelegramLinkText("@\(username)").foregroundStyle(.secondary).textSelection(.enabled)
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -116,7 +116,7 @@ struct MyProfileScreen: View {
                     LabeledContent("Telegram ID", value: String(user.id)).textSelection(.enabled)
                     if user.isPremium { Label("Telegram Premium", systemImage: "star") }
                     if !account.bio.isEmpty {
-                        LabeledContent("О себе", value: account.bio).textSelection(.enabled)
+                        LabeledContent("О себе") { TelegramLinkText(account.bio) }.textSelection(.enabled)
                     }
                 }
                 Section {
@@ -160,6 +160,7 @@ struct MyProfileScreen: View {
         }
         .navigationTitle("Мой профиль")
         .navigationBarTitleDisplayMode(.inline)
+        .telegramNavigation(account: account)
         .navigationDestination(item: $saved) { ChatScreen(account: account, initialChat: $0) }
         .task { await run { try await account.refreshProfile() } }
         .refreshable { await run { try await account.refreshProfile() } }
@@ -177,6 +178,7 @@ struct InterlocutorProfileScreen: View {
     @Environment(\.dismiss) private var dismiss
     let account: TelegramAccount
     let userID: Int64
+    let openChannel: (ChatSummary) -> Void
     @State private var details: ProfileDetails?
     @State private var channel: ChatSummary?
     @State private var gifts: [ProfileGift] = []
@@ -201,7 +203,7 @@ struct InterlocutorProfileScreen: View {
                         VStack(spacing: 8) {
                             AvatarView(account: account, title: user.name, photo: user.avatar, size: 72)
                             Text(verbatim: user.name).font(.title2.weight(.semibold))
-                            ForEach(user.usernames, id: \.self) { Text("@\($0)").foregroundStyle(.secondary) }
+                            ForEach(user.usernames, id: \.self) { TelegramLinkText("@\($0)").foregroundStyle(.secondary) }
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
@@ -210,7 +212,7 @@ struct InterlocutorProfileScreen: View {
                         Section {
                             Button { loadingStories = true } label: {
                                 HStack {
-                                    Label("Смотреть истории скрыто", systemImage: "eye.slash")
+                                    Label("Истории", systemImage: "circle.dashed")
                                     Spacer()
                                     if loadingStories { ProgressView() }
                                     else { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary) }
@@ -239,18 +241,24 @@ struct InterlocutorProfileScreen: View {
                 }
                 if let detail = details {
                     if !detail.bio.isEmpty {
-                        Section("О себе") { Text(verbatim: detail.bio).textSelection(.enabled) }
+                        Section("О себе") { TelegramLinkText(detail.bio).textSelection(.enabled) }
                     }
                     if detail.personalChatID != 0 {
                         Section("Личный канал") {
                             if let channel {
-                                HStack {
-                                    AvatarView(account: account, title: channel.title, photo: account.chats[channel.id]?.avatar, size: 32)
-                                    Text(verbatim: channel.title)
+                                Button { openChannel(channel) } label: {
+                                    HStack {
+                                        AvatarView(account: account, title: channel.title, photo: account.chats[channel.id]?.avatar, size: 32)
+                                        Text(verbatim: channel.title)
+                                        Spacer()
+                                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                                    }
+                                    .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
+                                .accessibilityHint("Открывает канал")
                                 LabeledContent("ID канала", value: String(channel.id)).textSelection(.enabled)
                                 if !channel.preview.isEmpty { Text(verbatim: channel.preview).foregroundStyle(.secondary) }
-                                NavigationLink("Открыть канал") { ChatScreen(account: account, initialChat: channel) }
                             } else {
                                 LabeledContent("ID канала", value: String(detail.personalChatID)).textSelection(.enabled)
                             }
@@ -299,7 +307,7 @@ struct InterlocutorProfileScreen: View {
             .navigationTitle("Профиль")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
-            .sheet(item: $stories) { StoryChooser(account: account, source: $0, viewing: .hidden) }
+            .sheet(item: $stories) { StoryViewer(account: account, source: $0) }
             .task(id: loadingStories) {
                 guard loadingStories else { return }
                 defer { loadingStories = false }
@@ -369,7 +377,7 @@ private struct GiftDetailsScreen: View {
                 if gift.edition > 0 { LabeledContent("Номер", value: gift.edition.formatted()) }
                 LabeledContent("Отправитель", value: gift.sender ?? "Telegram не показывает").textSelection(.enabled)
                 if let date = gift.date { LabeledContent("Получен", value: date.formatted(.dateTime.day().month().year().hour().minute())) }
-                if !gift.text.isEmpty { Text(verbatim: gift.text).textSelection(.enabled) }
+                if !gift.text.isEmpty { TelegramLinkText(gift.text).textSelection(.enabled) }
                 if gift.price > 0 { LabeledContent("Цена", value: "\(gift.price) звёзд Telegram") }
                 if gift.publishedBy != 0 { LabeledContent("ID канала-издателя", value: String(gift.publishedBy)).textSelection(.enabled) }
                 if gift.pinned { Label("Закреплён в профиле", systemImage: "pin") }
@@ -388,7 +396,7 @@ private struct GiftDetailsScreen: View {
                     if let sender = gift.originalSender { LabeledContent("Отправитель", value: sender).textSelection(.enabled) }
                     if let receiver = gift.originalReceiver { LabeledContent("Получатель", value: receiver).textSelection(.enabled) }
                     if let date = gift.originalDate { Text(date, format: .dateTime.day().month().year()) }
-                    if !gift.originalMessage.isEmpty { Text(verbatim: gift.originalMessage).textSelection(.enabled) }
+                    if !gift.originalMessage.isEmpty { TelegramLinkText(gift.originalMessage).textSelection(.enabled) }
                 }
             }
         }

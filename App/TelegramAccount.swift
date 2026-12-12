@@ -52,6 +52,7 @@ final class TelegramAccount: Identifiable {
     private(set) var bio = ""
     private(set) var activeStories = [Int64: ActiveStories]()
     private(set) var currentChatID: Int64?
+    @ObservationIgnored private var currentOwner: UUID?
     private(set) var messages = [ChatMessage]()
     private(set) var hasOlder = true
     private(set) var awayFromLatest = false
@@ -70,13 +71,11 @@ final class TelegramAccount: Identifiable {
     private var closeInProgress = false
     private var eraseOnClose = false
     private var isRestarting = false
-    private var currentStory: StoryKey?
     @ObservationIgnored private var lastSessionCheck: SessionDiagnostics?
     @ObservationIgnored private var loginDate: Date?
     @ObservationIgnored private var sessionErrorCode: String?
     @ObservationIgnored private var needsSessionCheck = false
     private var offlineTask: Task<Void, Never>?
-    private var sentTypingAt: Date?
     private var client: Int32?
     private var proxy: MTProtoProxy?
     private var legacyProxyEnabled = false
@@ -163,32 +162,17 @@ final class TelegramAccount: Identifiable {
                 setNetwork(transportReady && !closeInProgress)
                 if isReady {
                     if me == nil { prepareAuthorizedAccount() }
-                    else if !settings.ghost.hideOnline { setOnline(true) }
+                    else { setOption("online", false) }
                 }
             }
         } else {
             clearTransientCaches()
-            endStory()
-            if isReady && !settings.ghost.hideOnline { setOnline(false) }
-            if isReady && !settings.ghost.hideActions { sendTypingCancel() }
+            if isReady { setOption("online", false) }
             setNetwork(false)
             history.flushPending()
             drafts.flush()
         }
         updateProxyStatusTimer()
-    }
-
-    func changeGhost(_ ghost: GhostSettings) throws {
-        let old = settings.ghost
-        if ghost.hideStories && !old.hideStories { endStory() }
-        if ghost.hideActions && !old.hideActions { sendTypingCancel() }
-        var update = settings
-        update.ghost = ghost
-        try LocalVault.save(update, name: "settings.\(id.uuidString)")
-        settings = update
-        if old.hideOnline != ghost.hideOnline && isReady && isConnectedForUI {
-            setOnline(!ghost.hideOnline)
-        }
     }
 
     func changeDevice(_ device: DeviceProfile) throws {
@@ -326,6 +310,27 @@ final class TelegramAccount: Identifiable {
     func resendCode() async throws {
         guard authorization == "authorizationStateWaitCode" else { throw ClientError.unavailable }
         _ = try await request(td("resendAuthenticationCode", ["reason": td("resendCodeReasonUserRequest")]))
+    }
+
+    func resolve(_ link: TelegramLink) async throws -> TelegramDestination {
+        switch link {
+        case .chat(let name):
+            return .chat(try await lookupChat(name), messageID: nil)
+        case .story(let name, let id):
+            let chat = try await lookupChat(name)
+            return .story(StoryKey(chatID: chat.id, storyID: id))
+        case .post(let url):
+            let raw = try await request(td("getMessageLinkInfo", ["url": url]))
+            let id = raw.int("chat_id")
+            let message = raw.object("message")
+            guard raw.type == "messageLinkInfo", id != 0, message.type == "message",
+                  message.int("chat_id") == id, message.int("id") > 0 else { throw ClientError.missingLinkTarget }
+            return .chat(try await chatDetails(id), messageID: message.int("id"))
+        case .invite(let url):
+            let raw = try await request(td("checkChatInviteLink", ["invite_link": url]))
+            guard raw.type == "chatInviteLinkInfo", raw.int("chat_id") != 0 else { throw ClientError.inviteUnavailable }
+            return .chat(try await chatDetails(raw.int("chat_id")), messageID: nil)
+        }
     }
 
     func lookupChat(_ query: String) async throws -> ChatSummary {
@@ -475,26 +480,51 @@ final class TelegramAccount: Identifiable {
         pendingPrefetch = nil
     }
 
-    func enterChat(_ chat: ChatSummary) async throws {
+    func enterChat(_ chat: ChatSummary, owner: UUID, at messageID: Int64?) async throws {
         guard !chat.isSecret else { throw ClientError.protectedContent }
-        if currentChatID != chat.id {
+        try Task.checkCancellation()
+        if currentOwner != owner || currentChatID != chat.id {
+            currentOwner = owner
             pendingPrefetch = nil
             historyRequest = nil
             currentChatID = chat.id
             let live = chats[chat.id] ?? chat
-            messages = live.autoDelete == 0 && !live.protectedContent ? recent.get(chat.id) ?? [] : []
+            messages = messageID == nil && live.autoDelete == 0 && !live.protectedContent ? recent.get(chat.id) ?? [] : []
             invalidatePage(chat.id)
-            sentTypingAt = nil
             hasOlder = true
             awayFromLatest = false
         }
-        try await loadHistory(chat, before: 0)
+        guard let messageID else {
+            try await loadHistory(chat, before: 0)
+            return
+        }
+        awayFromLatest = true
+        let token = UUID()
+        historyRequest = token
+        defer { if historyRequest == token { historyRequest = nil } }
+        let raw = try await request(td("getChatHistory", [
+            "chat_id": chat.id, "from_message_id": messageID, "offset": -15,
+            "limit": 40, "only_local": false
+        ]))
+        try Task.checkCancellation()
+        guard historyRequest == token, currentOwner == owner else { return }
+        let live = chats[chat.id] ?? chat
+        var page = HistoryPage.decode(raw.objects("messages"), chat: live, before: 0, count: 40)
+        if !page.contains(where: { $0.id == messageID }) {
+            let item = try await request(td("getMessage", ["chat_id": chat.id, "message_id": messageID]))
+            try Task.checkCancellation()
+            guard historyRequest == token, currentOwner == owner else { return }
+            guard item.type == "message", item.int("id") == messageID, item.int("chat_id") == chat.id
+            else { throw ClientError.missingLinkTarget }
+            page.append(ChatMessage(item, chat: live))
+        }
+        merge(page)
     }
 
-    func leaveChat(_ chatID: Int64) {
-        guard currentChatID == chatID else { return }
+    func leaveChat(_ chatID: Int64, owner: UUID) {
+        guard currentChatID == chatID, currentOwner == owner else { return }
+        currentOwner = nil
         drafts.flush()
-        if !settings.ghost.hideActions { sendTypingCancel() }
         historyRequest = nil
         currentChatID = nil
         messages = []
@@ -586,74 +616,11 @@ final class TelegramAccount: Identifiable {
         return messages.reversed().filter { $0.chatID == chat.id && $0.matchesLocalSearch(query) }
     }
 
-    func markChatRead(_ chat: ChatSummary) async throws {
-        guard let currentClient = client, connection == "connectionStateReady" else { throw ClientError.unavailable }
-        let raw = try await request(td("getChat", ["chat_id": chat.id]))
-        let latest = ChatSummary(raw)
-        guard latest.hasUnread else { return }
-        guard latest.id == chat.id, !latest.isSecret, latest.autoDelete == 0 else {
-            throw ClientError.manualReadUnavailable
-        }
-        if latest.unread > 0 {
-            var last = ChatMessage(raw.object("last_message"), chat: latest)
-            if last.pending || last.failed {
-                last = messages.last(where: { $0.chatID == chat.id && $0.id < last.id && !$0.pending && !$0.failed }) ?? last
-            }
-            guard last.canAnchorManualRead, last.chatID == chat.id,
-                  last.id > raw.int("last_read_inbox_message_id") else { throw ClientError.manualReadUnavailable }
-            try Task.checkCancellation()
-            // This route is reachable only from the user's one-chat confirmation.
-            guard let client, client == currentClient, isReady, isConnectedForUI, !closeInProgress,
-                  connection == "connectionStateReady" else { throw ClientError.unavailable }
-            _ = try await TDTransport.shared.ask(client, td("viewMessages", [
-                "chat_id": chat.id, "message_ids": [last.id],
-                "force_read": true, "source": td("messageSourceOther")
-            ]))
-            returnOfflineIfNeeded()
-        } else if latest.markedUnread {
-            try Task.checkCancellation()
-            guard client == currentClient else { throw ClientError.unavailable }
-            _ = try await request(td("toggleChatIsMarkedAsUnread", ["chat_id": chat.id, "is_marked_as_unread": false]))
-        }
-    }
-
-    func viewed(_ message: ChatMessage) {
-        guard !message.outgoing && !message.ephemeral else { return }
-        privacyPost(td("viewMessages", [
-            "chat_id": message.chatID, "message_ids": [message.id],
-            "force_read": true, "source": td("messageSourceChatHistory")
-        ]))
-    }
-
-    func draftChanged(in chat: Int64, isEmpty: Bool) {
-        guard currentChatID == chat, !settings.ghost.hideActions else { return }
-        if isEmpty {
-            sendTypingCancel()
-        } else if sentTypingAt.map({ Date().timeIntervalSince($0) >= 5 }) ?? true {
-            sentTypingAt = Date()
-            privacyPost(td("sendChatAction", ["chat_id": chat, "action": td("chatActionTyping")]))
-        }
-    }
-
     func story(_ story: StoryKey) async throws -> StoryViewData {
         let value = try await request(td("getStory", storyFields(story).merging(["only_local": false]) { _, new in new }))
         guard value.type == "story", value.int("poster_chat_id") == story.chatID,
               value.int("id") == story.storyID else { throw ClientError.invalidResponse }
         return StoryViewData(value)
-    }
-
-    func storyDisplayed(_ story: StoryKey, viewing: StoryViewing) {
-        guard !viewing.hidesView(settings.ghost), isReady, isConnectedForUI else { return }
-        if currentStory == story { return }
-        endStory()
-        currentStory = story
-        privacyPost(td("openStory", storyFields(story)))
-    }
-
-    func endStory() {
-        guard let story = currentStory else { return }
-        currentStory = nil
-        post(td("closeStory", storyFields(story)))
     }
 
     func sendText(_ text: String, to chatID: Int64, replyTo: ReplyTarget? = nil) async throws {
@@ -1003,7 +970,7 @@ final class TelegramAccount: Identifiable {
 
     private func prepareAuthorizedAccount() {
         guard isReady, isConnectedForUI else { return }
-        if !settings.ghost.hideOnline { setOnline(true) }
+        setOption("online", false)
         if !didCleanMedia {
             didCleanMedia = true
             // Clear abandoned downloads once, keeping a grace period for in-flight work.
@@ -1038,7 +1005,6 @@ final class TelegramAccount: Identifiable {
     private func close() {
         guard client != nil, !closeInProgress else { return }
         closeInProgress = true
-        endStory()
         offlineTask?.cancel()
         offlineTask = nil
         history.flushPending()
@@ -1055,27 +1021,14 @@ final class TelegramAccount: Identifiable {
         post(td("setNetworkType", ["type": td(available ? "networkTypeOther" : "networkTypeNone")]))
     }
 
-    private func setOnline(_ online: Bool) {
-        if online && settings.ghost.hideOnline { return }
-        setOption("online", online)
-    }
-
     private func returnOfflineIfNeeded() {
-        guard settings.ghost.returnOffline, settings.ghost.hideOnline else { return }
         offlineTask?.cancel()
         offlineTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(350)) }
             catch { return }
-            guard let self, self.isReady, self.isConnectedForUI,
-                  self.settings.ghost.returnOffline, self.settings.ghost.hideOnline else { return }
-            self.setOnline(false)
+            guard let self, self.isReady, self.isConnectedForUI else { return }
+            self.setOption("online", false)
         }
-    }
-
-    private func sendTypingCancel() {
-        guard let chat = currentChatID, sentTypingAt != nil else { return }
-        sentTypingAt = nil
-        post(td("sendChatAction", ["chat_id": chat, "action": td("chatActionCancel")]))
     }
 
     private func storyFields(_ story: StoryKey) -> TDObject {
@@ -1107,7 +1060,7 @@ final class TelegramAccount: Identifiable {
     }
 
     private func request(_ body: TDObject, seconds: Int = 25) async throws -> TDObject {
-        guard let client, !sessionEnded, isConnectedForUI, transportReady, !closeInProgress, settings.ghost.permits(body.type) else {
+        guard let client, !sessionEnded, isConnectedForUI, transportReady, !closeInProgress else {
             throw ClientError.unavailable
         }
         do {
@@ -1122,14 +1075,6 @@ final class TelegramAccount: Identifiable {
 
     private func post(_ body: TDObject) {
         if let client { TDTransport.shared.post(client, body) }
-    }
-
-    private func privacyPost(_ body: TDObject) {
-        guard isReady, isConnectedForUI, settings.ghost.permits(body.type) else { return }
-        post(body)
-        if body.type == "viewMessages" || body.type == "openStory" {
-            returnOfflineIfNeeded()
-        }
     }
 
     private func merge(_ incoming: [ChatMessage], loadingOlder: Bool = false) {
@@ -1301,7 +1246,6 @@ final class TelegramAccount: Identifiable {
         case "authorizationStateClosed":
             clearTransientCaches()
             groupHandles = [:]
-            currentStory = nil
             loginDate = nil
             lastSessionCheck = nil
             sessionErrorCode = nil

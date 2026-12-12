@@ -4,6 +4,69 @@ import XCTest
 
 @MainActor
 final class ChatContentTests: XCTestCase {
+    func testInternalTelegramDestinations() {
+        XCTAssertEqual(TelegramLink("@someone_else"), .chat("someone_else"))
+        XCTAssertEqual(TelegramLink("HTTPS://T.ME/Example/"), .chat("Example"))
+        XCTAssertEqual(TelegramLink("t.me/ExampleBot?start=tag_42"), .chat("ExampleBot"))
+        XCTAssertEqual(TelegramLink("http://t.me/s/channel/132?single"), .post("https://t.me/channel/132"))
+        XCTAssertEqual(TelegramLink("t.me/c/481/23"), .post("https://t.me/c/481/23"))
+        XCTAssertEqual(TelegramLink("t.me/c/3012345678/42/63"), .post("https://t.me/c/3012345678/42/63"))
+        XCTAssertEqual(TelegramLink("t.me/example/13?comment=22"), .post("https://t.me/example/13?comment=22"))
+        XCTAssertNil(TelegramLink("t.me/example/13?comment=22&url=https://example.org"))
+        XCTAssertEqual(TelegramLink("t.me/channel/s/12"), .story("channel", 12))
+        XCTAssertEqual(TelegramLink("t.me/joinchat/invite-code"), .invite("https://t.me/+invite-code"))
+    }
+
+    func testUnsafeAddressesCannotCreateNavigation() {
+        for input in ["", "@", "name@example.com", "@123", "@foo@bar", "https://t.me.example.org/user",
+                      "t.me:443/user", "t.me@evil.test/account", "https://evil.test/?next=t.me/user",
+                      "https://evil.test/?a=@someone", "//t.me/example", "http://www.t.me/example",
+                      "t.me/exam%70le", "t.me//example", "t.me/example#fragment", "t.me/abc/0",
+                      "t.me/channel/99999999999999", "t.me/abc?start=https://evil.test", "t.me/foo/bar",
+                      "t.me/login/123", "t.me/proxy?server=example", "t.me/+12345",
+                      "t.me/share/url", "t.me/iv", "t.mе/example", "t.me/\u{202e}name",
+                      "mailto:person@company", "tg://resolve?domain=user", "file:///t.me/user",
+                      "javascript:alert(1)", "arivelna-internal:0", "[test](https://t.me/user)"] {
+            XCTAssertNil(TelegramLink(input), input)
+            XCTAssertTrue(TelegramLinkText(input).targets.isEmpty, input)
+        }
+    }
+
+    func testDisplayedLinksIgnoreHiddenTargetsAndPreserveStyles() throws {
+        let input = "👩‍💻 (@Alice), «t.me/Example/17». mail@example.org https://example.com"
+        var styled = AttributedString(input)
+        let range = try XCTUnwrap(styled.range(of: "@Alice"))
+        styled[range].inlinePresentationIntent = .stronglyEmphasized
+        styled.link = URL(string: "https://unrelated.example")
+        let view = TelegramLinkText(input, formatted: styled)
+        XCTAssertEqual(String(view.text.characters), input)
+        XCTAssertEqual(Set(view.targets.values), [.chat("Alice"), .post("https://t.me/Example/17")])
+        XCTAssertTrue(view.text.runs.compactMap(\.link).allSatisfy { $0.scheme == "arivelna-internal" })
+        let mention = try XCTUnwrap(view.text.range(of: "@Alice"))
+        XCTAssertEqual(view.text[mention].inlinePresentationIntent, .stronglyEmphasized)
+        let code = AttributedString("@alice", attributes: AttributeContainer().inlinePresentationIntent(.code))
+        XCTAssertTrue(TelegramLinkText("@alice", formatted: code).targets.isEmpty)
+        let many = String(repeating: "@someone ", count: 100)
+        XCTAssertEqual(TelegramLinkText(many).targets.count, 48)
+    }
+
+    func testFilteredOrExpiringMessagesDoNotActivateLinks() {
+        for (text, expiring) in [("@example", true), ("t.me/exam\u{200B}ple", false), ("@example", false)] {
+            var raw = td("message", ["content": td("messageText", ["text": TDObject.formattedText(text)])])
+            if expiring { raw["auto_delete_in"] = 60 }
+            let message = ChatMessage(raw, chat: nil)
+            XCTAssertEqual(message.allowsLinks, !expiring && text == "@example")
+        }
+    }
+
+    func testBotLinkButtonsOnlyExposeActualInternalDestination() throws {
+        let buttons = ["https://t.me/example?start=token", "https://unrelated.example", "tg://login"].map {
+            td("inlineKeyboardButton", ["text": "Подпись", "type": td("inlineKeyboardButtonTypeUrl", ["url": $0])])
+        }
+        let keyboard = try XCTUnwrap(BotKeyboard(td("replyMarkupInlineKeyboard", ["rows": [buttons]])))
+        XCTAssertEqual(keyboard.rows, [[BotButton(title: "@example", action: .telegram(.chat("example")))]])
+    }
+
     func testBasicReactionsOnlyAndNoRecentList() throws {
         let thumb = td("reactionTypeEmoji", ["emoji": "👍"])
         let choices = td("availableReactions", ["popular_reactions": [

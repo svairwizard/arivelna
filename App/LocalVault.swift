@@ -49,38 +49,14 @@ struct TelegramCredentials: Codable {
     }
 }
 
-struct GhostSettings: Codable, Equatable {
-    var hideRead = true
-    var hideStories = true
-    var hideOnline = true
-    var hideActions = true
-    var returnOffline = true
-    var warnBeforeStory = true
+// Decode the old archive preference without restoring any per-account visibility switches.
+struct LegacyArchivePreference: Codable {
     var retainHistory = false
-
-    var enabled: Bool { hideRead && hideStories && hideOnline && hideActions }
-
-    mutating func enable() {
-        hideRead = true
-        hideStories = true
-        hideOnline = true
-        hideActions = true
-        returnOffline = true
-    }
-
-    func permits(_ request: String) -> Bool {
-        switch request {
-        case "viewMessages", "openMessageContent", "sendMessageViewMetrics": !hideRead
-        case "openStory", "closeStory": !hideStories
-        case "sendChatAction": !hideActions
-        default: true
-        }
-    }
 }
 
 struct AccountSettings: Codable {
     var device = DeviceProfile()
-    var ghost = GhostSettings()
+    var ghost = LegacyArchivePreference()
     var archive: ArchiveSettings?
     var sessionEnded: Bool?
     var lastDisconnect: SessionDiagnostics?

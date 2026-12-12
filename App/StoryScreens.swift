@@ -3,77 +3,80 @@ import AVKit
 import ImageIO
 import SwiftUI
 
-struct StoryChooser: View {
-    @Environment(\.dismiss) private var dismiss
+struct StoryViewer: View {
     let account: TelegramAccount
     let source: ActiveStories
-    var viewing: StoryViewing = .accountDefault
-    @State private var selected: StoryKey?
-    @State private var pending: StoryKey?
-    @State private var confirmStory = false
+    @State private var index = 0
     @State private var expanded: ActiveStories?
-    @State private var loadingMore = false
-    @State private var pageError: String?
+    @State private var loading = false
+    @State private var error: String?
+    @Environment(\.dismiss) private var dismiss
+
     private var page: ActiveStories { expanded ?? source }
+    private var hasNext: Bool { index + 1 < page.stories.count || page.nextPostedID != nil }
 
     var body: some View {
-        NavigationStack {
-            List {
-                if viewing == .hidden {
-                    Label("Скрытый просмотр", systemImage: "eye.slash")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
-                ForEach(Array(page.stories.enumerated()), id: \.element.id) { index, story in
-                    Button("История \(index + 1)", systemImage: "circle.dashed") {
-                        if !viewing.hidesView(account.settings.ghost) && account.settings.ghost.warnBeforeStory {
-                            pending = story
-                            confirmStory = true
-                        } else {
-                            selected = story
+        Group {
+            if page.stories.indices.contains(index) {
+                let key = page.stories[index]
+                MediaViewer(account: account, source: .story(key))
+                    .id(key)
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        if page.stories.count > 1 || hasNext {
+                            HStack {
+                                Button("Предыдущая история", systemImage: "chevron.left") { index -= 1 }
+                                    .disabled(index == 0 || loading)
+                                Spacer()
+                                if loading { ProgressView() }
+                                else { Text("\(index + 1) / \(page.stories.count)").monospacedDigit().font(.footnote) }
+                                Spacer()
+                                Button("Следующая история", systemImage: "chevron.right") { next() }
+                                    .disabled(!hasNext || loading)
+                            }
+                            .labelStyle(.iconOnly).buttonStyle(.bordered).buttonBorderShape(.circle)
+                            .padding(.horizontal, 22).padding(.bottom, 8)
                         }
                     }
-                }
-                if page.nextPostedID != nil {
-                    Button("Ещё истории") { loadingMore = true }.disabled(loadingMore)
-                    if loadingMore { ProgressView() }
-                    if let pageError { Text(pageError).font(.footnote).foregroundStyle(.secondary) }
-                }
-                if page.stories.isEmpty { Text("Нет доступных историй").foregroundStyle(.secondary) }
-            }
-            .task(id: loadingMore) {
-                guard loadingMore else { return }
-                defer { loadingMore = false }
-                pageError = nil
-                do { expanded = try await account.addingPostedStories(to: page) }
-                catch is CancellationError {}
-                catch { pageError = error.localizedDescription }
-            }
-            .navigationTitle(account.chats[source.id]?.title ?? "Истории")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
-            .sheet(item: $selected) { MediaViewer(account: account, source: .story($0, viewing)) }
-            .confirmationDialog("Просмотр будет виден автору. Включить Ghost Mode?", isPresented: $confirmStory, titleVisibility: .visible) {
-                Button("Включить и открыть") {
-                    let story = pending
-                    var ghost = account.settings.ghost
-                    ghost.enable()
-                    if (try? account.changeGhost(ghost)) != nil { selected = story }
-                    pending = nil
-                }
-                Button("Открыть с отметкой") { selected = pending; pending = nil }
-                Button("Отмена", role: .cancel) { pending = nil }
+                    .simultaneousGesture(DragGesture(minimumDistance: 55).onEnded { value in
+                        let delta = value.translation
+                        guard !loading, abs(delta.width) > abs(delta.height) * 2 else { return }
+                        if delta.width < 0 { next() }
+                        else if index > 0 { index -= 1 }
+                    })
+            } else {
+                ContentUnavailableView("Нет доступных историй", systemImage: "circle.dashed")
             }
         }
+        .task(id: loading) {
+            guard loading else { return }
+            defer { loading = false }
+            do {
+                let more = try await account.addingPostedStories(to: page)
+                try Task.checkCancellation()
+                expanded = more
+                if index + 1 < more.stories.count { index += 1 }
+            } catch is CancellationError {
+            } catch { self.error = error.localizedDescription }
+        }
+        .alert("Истории", isPresented: isPresent($error)) { Button("ОК", role: .cancel) {} }
+            message: { Text(error ?? "") }
+    }
+
+    private func next() {
+        guard !loading else { return }
+        if index + 1 < page.stories.count { index += 1 }
+        else if page.nextPostedID != nil { loading = true }
+        else { dismiss() }
     }
 }
 
 enum MediaSource: Identifiable {
-    case story(StoryKey, StoryViewing)
+    case story(StoryKey)
     case message(chat: Int64, message: Int64, media: DisplayMedia)
 
     var id: String {
         switch self {
-        case .story(let key, _): "story/\(key.id)"
+        case .story(let key): "story/\(key.id)"
         case .message(let chat, let message, _): "message/\(chat)/\(message)"
         }
     }
@@ -84,6 +87,7 @@ struct MediaViewer: View {
     @Environment(\.scenePhase) private var phase
     let account: TelegramAccount
     let source: MediaSource
+    var pushed = false
     @State private var caption = ""
     @State private var image: UIImage?
     @State private var player: AVPlayer?
@@ -93,7 +97,7 @@ struct MediaViewer: View {
 
     private var title: String {
         switch source {
-        case .story(_, let mode): mode.hidesView(account.settings.ghost) ? "История · Режим призрака" : "История"
+        case .story(let key): account.chats[key.chatID]?.title ?? account.people[key.chatID]?.name ?? "История"
         case .message(_, _, let media): media.kind == .photo ? "Фото" : "Видео"
         }
     }
@@ -109,48 +113,57 @@ struct MediaViewer: View {
     }
 
     var body: some View {
-        NavigationStack {
-            VStack {
-                if let error {
-                    ContentUnavailableView("Не удалось открыть", systemImage: "exclamationmark.circle", description: Text(error))
-                } else if let image {
-                    Image(uiImage: image).resizable().scaledToFit().accessibilityLabel("Фото")
-                } else if let player {
-                    VideoPlayer(player: player)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification,
-                                                                        object: player.currentItem)) { _ in
-                            error = "Не удалось воспроизвести видео."
-                            stop()
-                        }
-                } else {
-                    ProgressView("Проверка и подготовка файла")
-                }
-                if !caption.isEmpty {
-                    ScrollView { Text(verbatim: caption).frame(maxWidth: .infinity, alignment: .leading).padding() }
-                        .frame(maxHeight: 140)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.vertical, 8)
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
-            .task { await prepare() }
-            .onChange(of: valid) { _, available in
-                if !available { stop(); dismiss() }
-            }
-            .onChange(of: phase) { _, next in
-                if next != .active { player?.pause() }
-                if next == .background { stop(); dismiss() }
-            }
-            .onDisappear { stop() }
+        if pushed {
+            viewer.telegramNavigation(account: account)
+        } else {
+            NavigationStack { viewer }
         }
+    }
+
+    private var viewer: some View {
+        VStack {
+            if let error {
+                ContentUnavailableView("Не удалось открыть", systemImage: "exclamationmark.circle", description: Text(error))
+            } else if let image {
+                Image(uiImage: image).resizable().scaledToFit().accessibilityLabel("Фото")
+            } else if let player {
+                VideoPlayer(player: player)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification,
+                                                                    object: player.currentItem)) { _ in
+                        error = "Не удалось воспроизвести видео."
+                        stop()
+                    }
+            } else {
+                ProgressView("Проверка и подготовка файла")
+            }
+            if !caption.isEmpty {
+                ScrollView { TelegramLinkText(caption).frame(maxWidth: .infinity, alignment: .leading).padding() }
+                    .frame(maxHeight: 140)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.vertical, 8)
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
+        .task {
+            visible = true
+            error = nil
+            await prepare()
+        }
+        .onChange(of: valid) { _, available in
+            if !available { stop(); dismiss() }
+        }
+        .onChange(of: phase) { _, next in
+            if next != .active { player?.pause() }
+            if next == .background { stop(); dismiss() }
+        }
+        .onDisappear { stop() }
     }
 
     private func stop() {
         visible = false
-        if case .story(_, .accountDefault) = source { account.endStory() }
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
@@ -163,7 +176,7 @@ struct MediaViewer: View {
         do {
             let media: DisplayMedia
             switch source {
-            case .story(let key, _):
+            case .story(let key):
                 let result = try await account.story(key)
                 guard let file = result.media, file.isStory else { throw ClientError.unsupportedMedia }
                 caption = result.caption
@@ -187,7 +200,7 @@ struct MediaViewer: View {
                 let playback = try await MediaSafety.video(file, story: media.isStory)
                 guard !Task.isCancelled, valid, visible, phase == .active else {
                     try? FileManager.default.removeItem(at: playback)
-                    dismiss()
+                    if !Task.isCancelled && visible { dismiss() }
                     return
                 }
                 playbackFile = playback
@@ -196,7 +209,6 @@ struct MediaViewer: View {
                 player = video
                 video.play()
             }
-            if case .story(let key, let mode) = source { account.storyDisplayed(key, viewing: mode) }
         } catch is CancellationError {
         } catch let failure as ClientError {
             error = failure.localizedDescription
