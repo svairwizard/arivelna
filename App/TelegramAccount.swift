@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import Observation
 
 enum ChatConnectionStatus: Equatable {
@@ -39,6 +40,14 @@ final class TelegramAccount: Identifiable {
     private(set) var myUserID: Int64 = 0
     private(set) var chats = [Int64: ChatSummary]()
     private(set) var people = [Int64: TelegramUser]()
+    private var groupHandles = [Int64: String]()
+    @ObservationIgnored private let avatars: NSCache<NSNumber, CGImage> = {
+        let cache = NSCache<NSNumber, CGImage>()
+        cache.countLimit = 96
+        cache.totalCostLimit = 10 * 1_048_576
+        return cache
+    }()
+    @ObservationIgnored private var avatarDownloads = [Int64: Task<CGImage?, Never>]()
     private(set) var contactIDs = Set<Int64>()
     private(set) var bio = ""
     private(set) var activeStories = [Int64: ActiveStories]()
@@ -146,6 +155,7 @@ final class TelegramAccount: Identifiable {
                 }
             }
         } else {
+            clearAvatars()
             endStory()
             if isReady && !settings.ghost.hideOnline { setOnline(false) }
             if isReady && !settings.ghost.hideActions { sendTypingCancel() }
@@ -366,9 +376,16 @@ final class TelegramAccount: Identifiable {
         return chats[id] ?? chat
     }
 
-    func searchKnownChats(_ term: String) async throws -> [ChatSummary] {
+    func username(of chat: ChatSummary) -> String? {
+        if let group = chat.supergroupID { return groupHandles[group] }
+        return people[chat.peerID]?.username
+    }
+
+    func searchChats(_ term: String, globally: Bool) async throws -> [ChatSummary] {
         guard !term.isEmpty else { return [] }
-        let result = try await request(td("searchChats", ["query": term, "limit": 50]))
+        let query = globally ? td("searchPublicChats", ["query": term]) : td("searchChats", ["query": term, "limit": 50])
+        let result = try await request(query)
+        guard result.type == "chats" else { throw ClientError.invalidResponse }
         var matches: [ChatSummary] = []
         for id in result.ids("chat_ids") {
             try Task.checkCancellation()
@@ -392,19 +409,25 @@ final class TelegramAccount: Identifiable {
 
     func stories(in chatID: Int64) async throws -> ActiveStories {
         let active = try await request(td("getChatActiveStories", ["chat_id": chatID]))
+        guard active.type == "chatActiveStories", active.int("chat_id") == chatID else { throw ClientError.invalidResponse }
         let result = ActiveStories(active)
-        let posted = try? await request(td("getChatPostedToChatPageStories", [
-            "chat_id": chatID, "from_story_id": 0, "limit": 20
+        do {
+            return try await addingPostedStories(to: result)
+        } catch {
+            try Task.checkCancellation()
+            guard !result.stories.isEmpty else { throw error }
+            return result
+        }
+    }
+
+    func addingPostedStories(to current: ActiveStories) async throws -> ActiveStories {
+        let page = try await request(td("getChatPostedToChatPageStories", [
+            "chat_id": current.id, "from_story_id": current.nextPostedID ?? 0, "limit": 20
         ]))
         try Task.checkCancellation()
-        var keys = result.stories
-        var seen = Set(keys)
-        for story in posted?.objects("stories") ?? [] {
-            let id = story.int("id")
-            let key = StoryKey(chatID: chatID, storyID: id)
-            if id > 0, seen.insert(key).inserted { keys.append(key) }
-        }
-        return ActiveStories(id: chatID, order: result.order, stories: keys)
+        var result = current
+        try result.appendPosted(page)
+        return result
     }
 
     func enterChat(_ chat: ChatSummary) async throws {
@@ -505,11 +528,13 @@ final class TelegramAccount: Identifiable {
 
     func story(_ story: StoryKey) async throws -> StoryViewData {
         let value = try await request(td("getStory", storyFields(story).merging(["only_local": false]) { _, new in new }))
+        guard value.type == "story", value.int("poster_chat_id") == story.chatID,
+              value.int("id") == story.storyID else { throw ClientError.invalidResponse }
         return StoryViewData(value)
     }
 
-    func storyDisplayed(_ story: StoryKey) {
-        guard !settings.ghost.hideStories, isReady, isConnectedForUI else { return }
+    func storyDisplayed(_ story: StoryKey, viewing: StoryViewing) {
+        guard !viewing.hidesView(settings.ghost), isReady, isConnectedForUI else { return }
         if currentStory == story { return }
         endStory()
         currentStory = story
@@ -579,6 +604,49 @@ final class TelegramAccount: Identifiable {
     func copy(_ message: ChatMessage, to chatID: Int64) async throws {
         guard message.canArchive else { throw ClientError.protectedContent }
         try await sendText(message.displayText, to: chatID)
+    }
+
+    func clearAvatars() {
+        for task in avatarDownloads.values { task.cancel() }
+        avatarDownloads.removeAll()
+        avatars.removeAllObjects()
+    }
+
+    func avatar(_ photo: AvatarPhoto) async -> CGImage? {
+        let id = photo.fileID
+        let key = NSNumber(value: id)
+        while !Task.isCancelled, isConnectedForUI, isReady, let session = client {
+            if let cached = avatars.object(forKey: key) { return cached }
+            if let existing = avatarDownloads[id] { return await existing.value }
+            if avatarDownloads.count >= 4, let pending = avatarDownloads.values.first {
+                _ = await pending.value
+                continue
+            }
+            let task = Task<CGImage?, Never> {
+                defer {
+                    if client == session {
+                        post(td("cancelDownloadFile", ["file_id": id, "only_if_pending": false]))
+                        post(td("deleteFile", ["file_id": id]))
+                    }
+                    if !Task.isCancelled { avatarDownloads[id] = nil }
+                }
+                do {
+                    let file = try await request(td("downloadFile", [
+                        "file_id": id, "priority": 2, "offset": 0, "limit": AvatarPhoto.byteLimit + 1, "synchronous": true
+                    ]), seconds: 20)
+                    try Task.checkCancellation()
+                    let url = try photo.checkedFile(file, database: tdDB, media: tdFiles)
+                    let bitmap = try await MediaSafety.photo(url, avatar: true)
+                    try Task.checkCancellation()
+                    guard client == session else { return nil }
+                    avatars.setObject(bitmap, forKey: key, cost: bitmap.bytesPerRow * bitmap.height)
+                    return bitmap
+                } catch { return nil }
+            }
+            avatarDownloads[id] = task
+            return await task.value
+        }
+        return nil
     }
 
     func downloadStory(_ media: StoryMedia) async throws -> URL {
@@ -940,8 +1008,14 @@ final class TelegramAccount: Identifiable {
         case "updateNewChat":
             let value = ChatSummary(object.object("chat"))
             if !value.isSecret { chats[value.id] = value }
+        case "updateChatPhoto":
+            chats[chat]?.avatar = AvatarPhoto(object.object("photo"))
+        case "updateSupergroup":
+            let group = object.object("supergroup")
+            let handles = group.object("usernames")["active_usernames"] as? [String]
+            groupHandles[group.int("id")] = handles?.first.map(TextSafety.clean)
         case "updateChatTitle":
-            chats[chat]?.title = object.string("title")
+            chats[chat]?.title = TextSafety.clean(object.string("title"))
         case "updateChatPosition":
             chats[chat]?.setPosition(object.object("position"))
         case "updateChatAddedToList", "updateChatRemovedFromList":
@@ -1056,6 +1130,8 @@ final class TelegramAccount: Identifiable {
             drafts.flush()
             updateProxyStatusTimer()
         case "authorizationStateClosed":
+            clearAvatars()
+            groupHandles = [:]
             client = nil
             closeInProgress = false
             transportReady = false

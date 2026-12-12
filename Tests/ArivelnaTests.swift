@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import XCTest
+import UIKit
 @testable import Arivelna
 
 @MainActor
@@ -330,6 +331,118 @@ final class ArivelnaTests: XCTestCase {
         XCTAssertTrue(keyboard.isInline)
     }
 
+    func testUnifiedSearchKeepsArchiveAndRanksExactMatchesOnce() {
+        let term = ChatSearch.term("  @exa\u{202E}mple  ")
+        XCTAssertEqual(term, ChatSearch.term("example"))
+        XCTAssertTrue(ChatSearch.term(" @ ").isEmpty)
+        let local = ChatSummary(td("chat", ["id": 1, "title": "Local", "chat_lists": [td("chatListArchive")]]))
+        let duplicate = ChatSummary(td("chat", ["id": 1, "title": "Duplicate"]))
+        let exact = ChatSummary(td("chat", ["id": -4, "type": td("chatTypeSupergroup", ["supergroup_id": 8])]))
+        let remote = ChatSummary(td("chat", ["id": 5]))
+        let secret = ChatSummary(td("chat", ["id": 6, "type": td("chatTypeSecret")]))
+        let result = ChatSearch.merge([[local], [duplicate], [remote, exact, secret, duplicate]], term: term) {
+            $0.supergroupID == 8 ? "Example" : nil
+        }
+        XCTAssertEqual(result.map(\.id), [-4, 1, 5])
+        XCTAssertTrue(result[1].inArchive)
+    }
+
+    func testPostedStoriesMergeWithActiveAndStayInSameProfile() throws {
+        var list = ActiveStories(td("chatActiveStories", [
+            "chat_id": 13, "stories": [td("storyInfo", ["story_id": 2])]
+        ]))
+        try list.appendPosted(td("stories", ["total_count": 3, "stories": [
+            td("story", ["poster_chat_id": 13, "id": 2]), td("story", ["poster_chat_id": 13, "id": 1])
+        ]]))
+        XCTAssertEqual(list.stories.map(\.storyID), [2, 1])
+        XCTAssertEqual(list.nextPostedID, 1)
+        try list.appendPosted(td("stories", ["total_count": 3, "stories": [
+            td("story", ["poster_chat_id": 14, "id": 99])
+        ]]))
+        XCTAssertEqual(list.stories.map(\.storyID), [2, 1])
+        XCTAssertNil(list.nextPostedID)
+    }
+
+    func testProfileStoryIsHiddenIndependentlyOfAccountSetting() {
+        var ghost = GhostSettings()
+        ghost.hideStories = false
+        XCTAssertTrue(StoryViewing.hidden.hidesView(ghost))
+        XCTAssertFalse(StoryViewing.accountDefault.hidesView(ghost))
+        ghost.hideStories = true
+        XCTAssertTrue(StoryViewing.hidden.hidesView(ghost))
+        XCTAssertTrue(StoryViewing.accountDefault.hidesView(ghost))
+    }
+
+    func testAvatarReadsOnlySmallProfileAndChatPhotos() {
+        let photo: TDObject = ["small": td("file", ["id": 41]), "big": td("file", ["id": 42]), "has_animation": true]
+        let user = TelegramUser(td("user", ["profile_photo": td("profilePhoto", photo)]))
+        let chat = ChatSummary(td("chat", ["photo": td("chatPhotoInfo", photo)]))
+        XCTAssertEqual(user.avatar?.fileID, 41)
+        XCTAssertEqual(chat.avatar, user.avatar)
+        XCTAssertNil(AvatarPhoto(td("photo", photo)))
+        XCTAssertNil(AvatarPhoto(td("profilePhoto", ["big": td("file", ["id": 123])])))
+        XCTAssertNil(AvatarPhoto(td("profilePhoto", ["small": td("file", ["id": 8, "expected_size": AvatarPhoto.byteLimit + 1])])))
+    }
+
+    func testAvatarRejectsIncompleteOversizedAndWrongAccountFiles() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = root.appending(path: "session")
+        let cache = root.appending(path: "media")
+        let folder = try LocalVault.protectedDirectory(cache.appending(path: "profile_photos"))
+        let path = folder.appending(path: "small.jpg")
+        try Data([1]).write(to: path)
+        let other = try LocalVault.protectedDirectory(root.appending(path: "other/profile_photos")).appending(path: "small.jpg")
+        try Data([1]).write(to: other)
+        let link = folder.appending(path: "link.jpg")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: other)
+        let photo = try XCTUnwrap(AvatarPhoto(td("chatPhotoInfo", ["small": td("file", ["id": 6])])))
+        func check(_ url: URL, id: Int = 6, complete: Bool = true, size: Int64 = 1) throws -> URL {
+            let local = td("localFile", ["path": url.path, "is_downloading_completed": complete])
+            return try photo.checkedFile(td("file", ["id": id, "size": size, "local": local]), database: database, media: cache)
+        }
+        XCTAssertEqual(try check(path), path.resolvingSymlinksInPath())
+        XCTAssertThrowsError(try check(path, id: 7))
+        XCTAssertThrowsError(try check(path, complete: false))
+        XCTAssertThrowsError(try check(path, size: AvatarPhoto.byteLimit + 1))
+        XCTAssertThrowsError(try check(other))
+        XCTAssertThrowsError(try check(link))
+    }
+
+    func testAvatarAndStoryReturnPixelsOnlyFromTaggedJPEG() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 320, height: 240), format: format).image { context in
+            UIColor.gray.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 320, height: 240))
+        }
+        let jpeg = try XCTUnwrap(image.jpegData(compressionQuality: 0.8))
+        let tag = Data("private comment".utf8)
+        var input = Data([0xFF, 0xD8])
+        for marker: UInt8 in [0xE1, 0xE2, 0xED, 0xFE] {
+            input.append(contentsOf: [0xFF, marker, 0, UInt8(tag.count + 2)])
+            input.append(tag)
+        }
+        input.append(jpeg.dropFirst(2))
+        input.append(tag)
+        try input.write(to: url)
+        XCTAssertNil(try MediaSafety.stripJPEGMetadata(input).range(of: tag))
+        for avatar in [true, false] {
+            let pixels = try await MediaSafety.photo(url, avatar: avatar)
+            XCTAssertEqual(pixels.width, avatar ? 160 : 320)
+            let raw = try XCTUnwrap(pixels.dataProvider?.data) as Data
+            XCTAssertEqual(raw.count, pixels.height * pixels.bytesPerRow)
+            XCTAssertNil(raw.range(of: tag))
+        }
+        try Data("not a photo".utf8).write(to: url)
+        do {
+            _ = try await MediaSafety.photo(url, avatar: true)
+            XCTFail("Unexpectedly decoded invalid photo")
+        } catch ClientError.unsupportedMedia {}
+    }
+
     func testStoryDownloadAcceptsSecureStoryPathOnly() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -354,16 +467,16 @@ final class ArivelnaTests: XCTestCase {
     func testJPEGMetadataAndTrailingDataAreRemoved() throws {
         let source = Data([0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x04, 0x11, 0x22,
                            0xFF, 0xDA, 0x00, 0x02, 0x33, 0xFF, 0x00, 0x38, 0xFF, 0xD9, 0xFF])
-        XCTAssertEqual(try StoryFileSafety.stripJPEGMetadata(source),
+        XCTAssertEqual(try MediaSafety.stripJPEGMetadata(source),
                        Data([0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x33, 0xFF, 0x00, 0x38, 0xFF, 0xD9]))
-        XCTAssertThrowsError(try StoryFileSafety.stripJPEGMetadata(source.dropLast(3)))
+        XCTAssertThrowsError(try MediaSafety.stripJPEGMetadata(source.dropLast(3)))
     }
 
     func testStoryVideoIsPlayableWithoutSourceTags() async throws {
         let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "story-metadata", withExtension: "mp4"))
         let tag = Data("ArivelnaPrivateTag".utf8)
         XCTAssertNotNil(try Data(contentsOf: fixture).range(of: tag))
-        let result = try await StoryFileSafety.video(fixture)
+        let result = try await MediaSafety.video(fixture)
         defer { try? FileManager.default.removeItem(at: result) }
         XCTAssertNil(try Data(contentsOf: result).range(of: tag))
         let asset = AVURLAsset(url: result)

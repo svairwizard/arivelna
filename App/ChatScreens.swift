@@ -7,18 +7,22 @@ struct ChatListScreen: View {
     @State private var history = false
     @State private var query = ""
     @State private var postStories: ActiveStories?
-    @State private var found: ChatSummary?
+    @State private var publicSearch: [ChatSummary] = []
+    @State private var globalLoading = false
+    @State private var searchError: String?
     @State private var knownSearch: [ChatSummary] = []
     @State private var network = false
     @State private var error: String?
 
+    private var term: String { ChatSearch.term(query) }
+
     private var chats: [ChatSummary] {
-        let term = TextSafety.clean(query).trimmingCharacters(in: .whitespacesAndNewlines)
+        let term = self.term
         let candidates = account.chats.values.filter { item in
             if term.isEmpty { return archived ? item.inArchive : item.order != 0 && !item.inArchive }
-            if archived && !item.inArchive { return false }
+            guard item.order != 0 || item.inArchive || account.people[item.peerID]?.isContact == true else { return false }
             return item.title.localizedCaseInsensitiveContains(term) ||
-                account.people[item.peerID]?.username?.localizedCaseInsensitiveContains(String(term.drop(while: { $0 == "@" }))) == true
+                account.username(of: item)?.localizedCaseInsensitiveContains(term) == true
         }
         let sorted = candidates.sorted { lhs, rhs in
             let a = max(lhs.order, lhs.archivedOrder)
@@ -26,11 +30,12 @@ struct ChatListScreen: View {
             return (a, lhs.id) > (b, rhs.id)
         }
         guard !term.isEmpty else { return sorted }
-        var seen = Set(sorted.map(\.id))
-        return sorted + knownSearch.filter { (!archived || $0.inArchive) && seen.insert($0.id).inserted }
+        let matches = ChatSearch.merge([sorted, knownSearch, publicSearch], term: term, username: account.username)
+        return matches.map { account.chats[$0.id] ?? $0 }
     }
 
     var body: some View {
+        let rows = chats
         List {
             if query.isEmpty {
                 Button(archived ? "Основные чаты" : "Архив", systemImage: archived ? "tray" : "archivebox") {
@@ -42,58 +47,50 @@ struct ChatListScreen: View {
                     storiesBar
                 }
             }
-            if query.first == "@" && query.count > 1 {
-                Section {
-                    if let found {
-                        NavigationLink(value: found) { ChatListRow(chat: found, showUnread: false) }
-                    } else {
-                        Button("Найти в Telegram", systemImage: "magnifyingglass") {
-                            let username = query
-                            Task { await run {
-                                let result = try await account.lookupChat(username)
-                                if query == username { found = result }
-                            } }
-                        }
-                    }
-                }
-            }
             Section {
-                ForEach(chats) { chat in
+                ForEach(rows) { chat in
                     NavigationLink(value: chat) {
-                        ChatListRow(chat: chat, showUnread: true)
+                        ChatListRow(account: account, chat: chat, showUnread: true, searching: !term.isEmpty)
                     }
                 }
                 if query.isEmpty {
                     Button("Загрузить ещё") { Task { await run { try await account.moreChats(archived: archived) } } }
                         .font(.footnote)
                 }
-                if chats.isEmpty {
+                if globalLoading {
+                    ProgressView("Поиск в Telegram…").font(.footnote)
+                } else if let searchError {
+                    Text(searchError).font(.footnote).foregroundStyle(.secondary)
+                } else if rows.isEmpty {
                     Text(account.connection == "connectionStateReady" ? "Чаты не найдены" : account.connectionStatus.title)
                         .foregroundStyle(.secondary)
                 }
             }
         }
         .listStyle(.plain)
-        .searchable(text: $query, prompt: "Поиск по чатам или @username")
-        .onChange(of: query) { _, _ in found = nil }
+        .searchable(text: $query, prompt: "Поиск в Telegram")
+        .onChange(of: term) { _, _ in
+            publicSearch = []
+            knownSearch = []
+            searchError = nil
+        }
         .navigationTitle(archived ? "Архив" : "Чаты")
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(for: ChatSummary.self) { chat in
             ChatScreen(account: account, initialChat: chat)
         }
-        .task(id: query) {
-            knownSearch = []
-            let term = TextSafety.clean(query).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !term.isEmpty else { return }
+        .task(id: term) {
+            let input = term
+            guard !input.isEmpty else { return }
             do {
-                try await Task.sleep(for: .milliseconds(200))
+                try await Task.sleep(for: .milliseconds(120))
+                let matches = try await account.searchChats(input, globally: false)
+                try Task.checkCancellation()
+                if input == term { knownSearch = matches }
                 try? await account.listChats(archived: true)
-                try Task.checkCancellation()
-                let matches = try await account.searchKnownChats(term)
-                try Task.checkCancellation()
-                knownSearch = matches
             } catch {}
         }
+        .task(id: term) { await searchTelegram(term) }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -124,15 +121,42 @@ struct ChatListScreen: View {
         .alert("Чаты", isPresented: isPresent($error)) { Button("ОК", role: .cancel) {} } message: { Text(error ?? "") }
     }
 
+    private func searchTelegram(_ input: String) async {
+        globalLoading = !input.isEmpty
+        guard !input.isEmpty else { return }
+        defer { if !Task.isCancelled && term == input { globalLoading = false } }
+        do {
+            try await Task.sleep(for: .milliseconds(380))
+            var results = try await account.searchChats(input, globally: true)
+            try Task.checkCancellation()
+            // Keep exact username resolution for handles missing from the ranked page.
+            publicSearch = results
+            if (results.isEmpty || query.hasPrefix("@")), input.count >= 4,
+               !results.contains(where: { account.username(of: $0)?.caseInsensitiveCompare(input) == .orderedSame }),
+               let direct = try? await account.lookupChat(input) {
+                results.insert(direct, at: 0)
+            }
+            try Task.checkCancellation()
+            guard term == input else { return }
+            publicSearch = results
+            searchError = nil
+        } catch is CancellationError {
+        } catch {
+            guard !Task.isCancelled, term == input else { return }
+            searchError = "Глобальный поиск недоступен. " + error.localizedDescription
+        }
+    }
+
     private var storiesBar: some View {
         ScrollView(.horizontal) {
-            HStack(alignment: .top, spacing: 14) {
+            LazyHStack(alignment: .top, spacing: 14) {
                 ForEach(account.activeStories.values.sorted { $0.order > $1.order }) { story in
                     Button {
                         postStories = story
                     } label: {
                         VStack(spacing: 5) {
-                            Monogram(title: name(story.id), size: 44)
+                            AvatarView(account: account, title: name(story.id),
+                                       photo: account.chats[story.id]?.avatar ?? account.people[story.id]?.avatar, size: 44)
                                 .overlay(Circle().strokeBorder(.tint, lineWidth: 1.5))
                             Text(name(story.id)).font(.caption2).lineLimit(1)
                         }.frame(width: 62)
@@ -156,7 +180,37 @@ struct ChatListScreen: View {
     }
 }
 
-struct Monogram: View {
+struct AvatarView: View {
+    let account: TelegramAccount
+    let title: String
+    let photo: AvatarPhoto?
+    var size: CGFloat = 40
+    @State private var loaded: (photo: AvatarPhoto, bitmap: CGImage)?
+
+    var body: some View {
+        ZStack {
+            if let loaded, loaded.photo == photo {
+                Image(decorative: loaded.bitmap, scale: 1)
+                    .resizable().scaledToFill().frame(width: size, height: size).clipShape(Circle())
+            } else {
+                Monogram(title: title, size: size)
+            }
+        }
+        .accessibilityHidden(true)
+        .task(id: photo) {
+            guard loaded?.photo != photo else { return }
+            loaded = nil
+            guard let photo else { return }
+            // Avoid starting downloads for rows scrolled past immediately.
+            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+            if let bitmap = await account.avatar(photo), !Task.isCancelled {
+                loaded = (photo, bitmap)
+            }
+        }
+    }
+}
+
+private struct Monogram: View {
     let title: String
     var size: CGFloat = 40
 
@@ -171,15 +225,19 @@ struct Monogram: View {
 }
 
 struct ChatListRow: View {
+    let account: TelegramAccount
     let chat: ChatSummary
     let showUnread: Bool
+    var searching = false
 
     var body: some View {
         HStack(spacing: 12) {
-            Monogram(title: chat.title)
+            AvatarView(account: account, title: chat.title, photo: chat.avatar)
             VStack(alignment: .leading, spacing: 3) {
                 Text(chat.title.isEmpty ? "Чат" : chat.title).font(.body.weight(.medium)).lineLimit(1)
-                if !chat.preview.isEmpty {
+                if searching, let handle = account.username(of: chat) {
+                    Text("@\(handle)").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                } else if !chat.preview.isEmpty {
                     Text(chat.preview).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
@@ -284,16 +342,26 @@ struct ChatScreen: View {
             if chat.peerID > 0 {
                 ToolbarItem(placement: .principal) {
                     Button { profile = ProfileTarget(id: chat.peerID) } label: {
-                        VStack(spacing: 2) {
-                            Text(chat.title).font(.headline).lineLimit(1)
-                            if let mutuality = account.people[chat.peerID]?.mutuality {
-                                Text(mutuality).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        HStack(spacing: 8) {
+                            AvatarView(account: account, title: chat.title, photo: chat.avatar, size: 32)
+                            VStack(spacing: 2) {
+                                Text(chat.title).font(.headline).lineLimit(1)
+                                if let mutuality = account.people[chat.peerID]?.mutuality {
+                                    Text(mutuality).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
                             }
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityHint("Открывает профиль собеседника")
+                }
+            } else {
+                ToolbarItem(placement: .principal) {
+                    HStack(spacing: 8) {
+                        AvatarView(account: account, title: chat.title, photo: chat.avatar, size: 32)
+                        Text(chat.title).font(.headline).lineLimit(1)
+                    }
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -529,7 +597,7 @@ struct ChatScreen: View {
         let name = account.displayName.isEmpty ? label : account.displayName
         let subtitle = account.me?.username.map { "@\($0)" } ?? (name == label ? nil : label)
         return HStack(spacing: 6) {
-            Monogram(title: name, size: 20)
+            AvatarView(account: account, title: name, photo: account.me?.avatar, size: 20)
             Text(name).font(.caption.weight(.medium)).lineLimit(1)
             if let subtitle {
                 Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)

@@ -117,7 +117,10 @@ final class AccountHub {
 
     func select(_ id: UUID) {
         guard accounts.contains(where: { $0.id == id }) else { return }
-        if selectedID != id { selected?.drafts.flush() }
+        if selectedID != id {
+            selected?.drafts.flush()
+            selected?.clearAvatars()
+        }
         selectedID = id
         defaults.set(id.uuidString, forKey: "account.selected")
         updateConnections()

@@ -7,16 +7,25 @@ struct StoryChooser: View {
     @Environment(\.dismiss) private var dismiss
     let account: TelegramAccount
     let source: ActiveStories
+    var viewing: StoryViewing = .accountDefault
     @State private var selected: StoryKey?
     @State private var pending: StoryKey?
     @State private var confirmStory = false
+    @State private var expanded: ActiveStories?
+    @State private var loadingMore = false
+    @State private var pageError: String?
+    private var page: ActiveStories { expanded ?? source }
 
     var body: some View {
         NavigationStack {
             List {
-                ForEach(Array(source.stories.enumerated()), id: \.element.id) { index, story in
+                if viewing == .hidden {
+                    Label("Скрытый просмотр", systemImage: "eye.slash")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                ForEach(Array(page.stories.enumerated()), id: \.element.id) { index, story in
                     Button("История \(index + 1)", systemImage: "circle.dashed") {
-                        if !account.settings.ghost.hideStories && account.settings.ghost.warnBeforeStory {
+                        if !viewing.hidesView(account.settings.ghost) && account.settings.ghost.warnBeforeStory {
                             pending = story
                             confirmStory = true
                         } else {
@@ -24,12 +33,25 @@ struct StoryChooser: View {
                         }
                     }
                 }
-                if source.stories.isEmpty { Text("Активных историй нет").foregroundStyle(.secondary) }
+                if page.nextPostedID != nil {
+                    Button("Ещё истории") { loadingMore = true }.disabled(loadingMore)
+                    if loadingMore { ProgressView() }
+                    if let pageError { Text(pageError).font(.footnote).foregroundStyle(.secondary) }
+                }
+                if page.stories.isEmpty { Text("Нет доступных историй").foregroundStyle(.secondary) }
+            }
+            .task(id: loadingMore) {
+                guard loadingMore else { return }
+                defer { loadingMore = false }
+                pageError = nil
+                do { expanded = try await account.addingPostedStories(to: page) }
+                catch is CancellationError {}
+                catch { pageError = error.localizedDescription }
             }
             .navigationTitle(account.chats[source.id]?.title ?? "Истории")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
-            .sheet(item: $selected) { StoryScreen(account: account, key: $0) }
+            .sheet(item: $selected) { StoryScreen(account: account, key: $0, viewing: viewing) }
             .confirmationDialog("Просмотр будет виден автору. Включить Ghost Mode?", isPresented: $confirmStory, titleVisibility: .visible) {
                 Button("Включить и открыть") {
                     let story = pending
@@ -49,6 +71,7 @@ private struct StoryScreen: View {
     @Environment(\.dismiss) private var dismiss
     let account: TelegramAccount
     let key: StoryKey
+    let viewing: StoryViewing
     @State private var story: StoryViewData?
     @State private var image: UIImage?
     @State private var player: AVPlayer?
@@ -74,12 +97,12 @@ private struct StoryScreen: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .padding()
-            .navigationTitle(account.settings.ghost.hideStories ? "История · Режим призрака" : "История")
+            .navigationTitle(viewing.hidesView(account.settings.ghost) ? "История · Режим призрака" : "История")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
             .task { await prepare() }
             .onDisappear {
-                account.endStory()
+                if viewing == .accountDefault { account.endStory() }
                 player?.pause()
                 player?.replaceCurrentItem(with: nil)
                 player = nil
@@ -99,9 +122,11 @@ private struct StoryScreen: View {
             let source = try await account.downloadStory(media)
             switch media.kind {
             case .photo:
-                image = try StoryFileSafety.photo(source)
+                let bitmap = try await MediaSafety.photo(source, avatar: false)
+                try Task.checkCancellation()
+                image = UIImage(cgImage: bitmap)
             case .video:
-                let playback = try await StoryFileSafety.video(source)
+                let playback = try await MediaSafety.video(source)
                 if Task.isCancelled {
                     try? FileManager.default.removeItem(at: playback)
                     return
@@ -112,7 +137,7 @@ private struct StoryScreen: View {
                 player = video
             }
             try Task.checkCancellation()
-            account.storyDisplayed(key)
+            account.storyDisplayed(key, viewing: viewing)
         } catch is CancellationError {
         } catch {
             self.error = error.localizedDescription
@@ -120,20 +145,36 @@ private struct StoryScreen: View {
     }
 }
 
-enum StoryFileSafety {
-    static func photo(_ url: URL) throws -> UIImage {
-        let data = try stripJPEGMetadata(Data(contentsOf: url, options: .mappedIfSafe))
+enum MediaSafety {
+    @concurrent static func photo(_ url: URL, avatar: Bool) async throws -> CGImage {
+        try Task.checkCancellation()
+        let maxBytes = avatar ? Int(AvatarPhoto.byteLimit) : 10 * 1_048_576
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let bytes = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        guard bytes.count <= maxBytes else { throw ClientError.oversized }
+        let data = try stripJPEGMetadata(bytes)
+        let maxDimension = avatar ? 640 : 8192
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              (1...8192).contains(width), (1...8192).contains(height), width * height <= 25_000_000,
+              (1...maxDimension).contains(width), (1...maxDimension).contains(height), width * height <= 25_000_000,
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceThumbnailMaxPixelSize: 1600,
+                kCGImageSourceThumbnailMaxPixelSize: avatar ? 160 : 1600,
                 kCGImageSourceShouldCacheImmediately: true
               ] as CFDictionary) else { throw ClientError.unsupportedMedia }
-        return UIImage(cgImage: image)
+        // The display and cache receive only a fresh pixel buffer, never the JPEG provider.
+        try Task.checkCancellation()
+        guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+            throw ClientError.unsupportedMedia
+        }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard let bitmap = context.makeImage() else { throw ClientError.unsupportedMedia }
+        return bitmap
     }
 
     static func stripJPEGMetadata(_ data: Data) throws -> Data {
@@ -228,6 +269,14 @@ enum StoryFileSafety {
         do {
             try await export.export(to: target, as: .mp4)
             try Task.checkCancellation()
+            let output = AVURLAsset(url: target, options: [
+                AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
+            ])
+            let tracks = try await output.load(.tracks)
+            guard tracks.filter({ $0.mediaType == .video }).count == 1,
+                  tracks.filter({ $0.mediaType == .audio }).count <= 1,
+                  tracks.allSatisfy({ $0.mediaType == .video || $0.mediaType == .audio }),
+                  try await output.load(.metadata).isEmpty else { throw ClientError.unsupportedMedia }
             try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: target.path)
             return target
         } catch {

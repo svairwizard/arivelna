@@ -34,7 +34,7 @@ struct ContactsScreen: View {
                 ForEach(contacts) { user in
                     Button { open(user) } label: {
                         HStack(spacing: 12) {
-                            Monogram(title: user.name)
+                            AvatarView(account: account, title: user.name, photo: user.avatar)
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(user.name).foregroundStyle(.primary)
                                 if let mutuality = user.mutuality {
@@ -100,7 +100,7 @@ struct MyProfileScreen: View {
             if let user = account.me {
                 Section {
                     VStack(spacing: 8) {
-                        Monogram(title: user.name, size: 64)
+                        AvatarView(account: account, title: user.name, photo: user.avatar, size: 64)
                         Text(user.name).font(.title2.weight(.semibold))
                         if let username = user.username {
                             Text("@\(username)").foregroundStyle(.secondary).textSelection(.enabled)
@@ -185,6 +185,9 @@ struct InterlocutorProfileScreen: View {
     @State private var loadingMusic = false
     @State private var profileError: String?
     @State private var giftError: String?
+    @State private var stories: ActiveStories?
+    @State private var loadingStories = false
+    @State private var storyError: String?
 
     private var user: TelegramUser? { account.people[userID] }
 
@@ -194,12 +197,26 @@ struct InterlocutorProfileScreen: View {
                 if let user {
                     Section {
                         VStack(spacing: 8) {
-                            Monogram(title: user.name, size: 72)
+                            AvatarView(account: account, title: user.name, photo: user.avatar, size: 72)
                             Text(verbatim: user.name).font(.title2.weight(.semibold))
                             ForEach(user.usernames, id: \.self) { Text("@\($0)").foregroundStyle(.secondary) }
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
+                    }
+                    if !user.isBot {
+                        Section {
+                            Button { loadingStories = true } label: {
+                                HStack {
+                                    Label("Смотреть истории скрыто", systemImage: "eye.slash")
+                                    Spacer()
+                                    if loadingStories { ProgressView() }
+                                    else { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary) }
+                                }
+                            }
+                            .disabled(loadingStories)
+                            if let storyError { Text(storyError).font(.footnote).foregroundStyle(.secondary) }
+                        }
                     }
                     Section("Об аккаунте") {
                         LabeledContent("Telegram ID", value: String(user.id)).textSelection(.enabled)
@@ -225,7 +242,10 @@ struct InterlocutorProfileScreen: View {
                     if detail.personalChatID != 0 {
                         Section("Личный канал") {
                             if let channel {
-                                Text(verbatim: channel.title)
+                                HStack {
+                                    AvatarView(account: account, title: channel.title, photo: account.chats[channel.id]?.avatar, size: 32)
+                                    Text(verbatim: channel.title)
+                                }
                                 LabeledContent("ID канала", value: String(channel.id)).textSelection(.enabled)
                                 if !channel.preview.isEmpty { Text(verbatim: channel.preview).foregroundStyle(.secondary) }
                                 NavigationLink("Открыть канал") { ChatScreen(account: account, initialChat: channel) }
@@ -277,6 +297,21 @@ struct InterlocutorProfileScreen: View {
             .navigationTitle("Профиль")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
+            .sheet(item: $stories) { StoryChooser(account: account, source: $0, viewing: .hidden) }
+            .task(id: loadingStories) {
+                guard loadingStories else { return }
+                defer { loadingStories = false }
+                storyError = nil
+                do {
+                    let chat = try await account.privateChat(with: userID)
+                    try Task.checkCancellation()
+                    let result = try await account.stories(in: chat.id)
+                    try Task.checkCancellation()
+                    if result.stories.isEmpty { storyError = "Нет доступных историй" }
+                    else { stories = result }
+                } catch is CancellationError {
+                } catch { storyError = error.localizedDescription }
+            }
             .task(id: userID) {
                 do {
                     let result = try await account.profileDetails(for: userID)

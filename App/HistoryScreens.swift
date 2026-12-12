@@ -131,7 +131,7 @@ struct CopyScreen: View {
         NavigationStack {
             List {
                 ForEach(chats) { chat in
-                    Button { destination = chat; confirmDestination = true } label: { ChatListRow(chat: chat, showUnread: false) }
+                    Button { destination = chat; confirmDestination = true } label: { ChatListRow(account: account, chat: chat, showUnread: false) }
                 }
                 if chats.isEmpty { Text("Подходящих чатов нет").foregroundStyle(.secondary) }
             }

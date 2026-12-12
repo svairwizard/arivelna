@@ -3,6 +3,7 @@ import Foundation
 struct TelegramUser: Identifiable, Equatable {
     let id: Int64
     let name: String
+    let avatar: AvatarPhoto?
     let usernames: [String]
     var username: String? { usernames.first }
     let phone: String?
@@ -15,6 +16,7 @@ struct TelegramUser: Identifiable, Equatable {
 
     init(_ raw: TDObject) {
         id = raw.int("id")
+        avatar = AvatarPhoto(raw.object("profile_photo"))
         let names = [raw.string("first_name"), raw.string("last_name")].filter { !$0.isEmpty }
         let handles = (raw.object("usernames")["active_usernames"] as? [String] ?? []).map(TextSafety.clean)
         usernames = handles
@@ -73,6 +75,8 @@ struct ActiveSession {
 struct ChatSummary: Identifiable, Hashable, Codable {
     let id: Int64
     var title: String
+    var avatar: AvatarPhoto?
+    let supergroupID: Int64?
     let type: String
     let peerID: Int64
     let isChannel: Bool
@@ -92,6 +96,8 @@ struct ChatSummary: Identifiable, Hashable, Codable {
         let kind = raw.object("type")
         type = kind.type
         peerID = kind.int("user_id")
+        avatar = AvatarPhoto(raw.object("photo"))
+        supergroupID = kind.type == "chatTypeSupergroup" ? kind.int("supergroup_id") : nil
         isChannel = kind.bool("is_channel")
         protectedContent = raw.bool("has_protected_content")
         autoDelete = raw.int("message_auto_delete_time")
@@ -118,6 +124,26 @@ struct ChatSummary: Identifiable, Hashable, Codable {
         case "chatListArchive": archivedOrder = order
         default: break
         }
+    }
+}
+
+enum ChatSearch {
+    static func term(_ text: String) -> String {
+        let cleaned = TextSafety.clean(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(cleaned.drop(while: { $0 == "@" })).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func merge(_ groups: [[ChatSummary]], term: String, username: (ChatSummary) -> String?) -> [ChatSummary] {
+        var seen = Set<Int64>()
+        var exact = [ChatSummary]()
+        var rest = [ChatSummary]()
+        for group in groups {
+            for chat in group where chat.id != 0 && !chat.isSecret && seen.insert(chat.id).inserted {
+                if username(chat)?.caseInsensitiveCompare(term) == .orderedSame { exact.append(chat) }
+                else { rest.append(chat) }
+            }
+        }
+        return exact + rest
     }
 }
 
@@ -266,6 +292,14 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     var date: Date { Date(timeIntervalSince1970: TimeInterval(timestamp)) }
 }
 
+enum StoryViewing {
+    case accountDefault, hidden
+
+    func hidesView(_ ghost: GhostSettings) -> Bool {
+        self == .hidden || ghost.hideStories
+    }
+}
+
 struct StoryKey: Identifiable, Hashable {
     let chatID: Int64
     let storyID: Int64
@@ -275,12 +309,22 @@ struct StoryKey: Identifiable, Hashable {
 struct ActiveStories: Identifiable {
     let id: Int64
     let order: Int64
-    let stories: [StoryKey]
+    private(set) var stories: [StoryKey]
+    private(set) var nextPostedID: Int64?
+    private var postedCount = 0
 
-    init(id: Int64, order: Int64, stories: [StoryKey]) {
-        self.id = id
-        self.order = order
-        self.stories = stories
+    mutating func appendPosted(_ page: TDObject) throws {
+        guard page.type == "stories" else { throw ClientError.invalidResponse }
+        var seen = Set(stories)
+        let items = page.objects("stories")
+        for item in items {
+            let key = StoryKey(chatID: id, storyID: item.int("id"))
+            guard item.int("poster_chat_id") == id, key.storyID > 0 else { continue }
+            if seen.insert(key).inserted { stories.append(key) }
+        }
+        postedCount += items.count
+        let last = items.last?.int("id") ?? 0
+        nextPostedID = last > 0 && last != nextPostedID && postedCount < page.int("total_count") ? last : nil
     }
 
     init(_ raw: TDObject) {
@@ -330,15 +374,41 @@ struct StoryMedia {
     }
 
     func checkedFile(_ file: TDObject, database: URL, media: URL) throws -> URL {
+        try MediaDirectory.stories.checkedFile(file, id: fileID, limit: byteLimit, database: database, media: media)
+    }
+}
+
+struct AvatarPhoto: Hashable, Codable {
+    static let byteLimit: Int64 = 512 * 1024
+    let fileID: Int64
+
+    init?(_ photo: TDObject) {
+        guard photo.type == "profilePhoto" || photo.type == "chatPhotoInfo" else { return nil }
+        let small = photo.object("small")
+        fileID = small.int("id")
+        guard small.type == "file", fileID > 0, fileID <= Int32.max,
+              max(small.int("size"), small.int("expected_size")) <= Self.byteLimit else { return nil }
+    }
+
+    func checkedFile(_ file: TDObject, database: URL, media: URL) throws -> URL {
+        try MediaDirectory.avatars.checkedFile(file, id: fileID, limit: Self.byteLimit, database: database, media: media)
+    }
+}
+
+private enum MediaDirectory: String {
+    case stories
+    case avatars = "profile_photos"
+
+    func checkedFile(_ file: TDObject, id fileID: Int64, limit byteLimit: Int64, database: URL, media: URL) throws -> URL {
         let local = file.object("local")
         let path = local.string("path")
-        guard file.int("id") == fileID, !path.isEmpty else { throw ClientError.storyDownloadIncomplete }
+        guard file.type == "file", file.int("id") == fileID, path.hasPrefix("/") else { throw ClientError.storyDownloadIncomplete }
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
-        let directories = [database, media].map { $0.resolvingSymlinksInPath().appending(path: "stories").path }
+        let directories = [database, media].map { $0.resolvingSymlinksInPath().appending(path: rawValue).path }
         guard directories.contains(url.deletingLastPathComponent().path) else { throw ClientError.unsupportedMedia }
         let attributes = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
         let bytes = Int64(attributes.fileSize ?? 0)
-        guard max(bytes, file.int("size"), local.int("downloaded_size")) <= byteLimit else { throw ClientError.oversized }
+        guard max(bytes, file.int("size"), file.int("expected_size"), local.int("downloaded_size")) <= byteLimit else { throw ClientError.oversized }
         guard attributes.isRegularFile == true, bytes > 0, local.bool("is_downloading_completed") else {
             throw ClientError.storyDownloadIncomplete
         }
