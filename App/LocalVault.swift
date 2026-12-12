@@ -83,6 +83,7 @@ struct AccountSettings: Codable {
     var ghost = GhostSettings()
     var archive: ArchiveSettings?
     var sessionEnded: Bool?
+    var lastDisconnect: SessionDiagnostics?
 
     var archiveSettings: ArchiveSettings {
         archive ?? ArchiveSettings(scope: ghost.retainHistory ? .all : .off,

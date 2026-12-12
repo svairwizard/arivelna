@@ -138,7 +138,7 @@ final class LocalHistory {
         for message in messages where message.chatID == chat.id && message.canArchive && isWithinRetention(message, cutoff: cutoff) {
             guard !contents.wasCleared(message) else { continue }
             var message = message
-            message.botKeyboard = nil
+            message.discardPresentationData()
             let key = recordID(message)
             if let existing = contents.records[key] {
                 guard !existing.removed && message.edit >= existing.message.edit && message != existing.message else { continue }
@@ -157,6 +157,7 @@ final class LocalHistory {
         var message = record.message
         if let edit { message.edit = edit }
         else { message.apply(content) }
+        message.discardPresentationData()
         if message.canArchive {
             update(message, record: record, key: key)
         } else {

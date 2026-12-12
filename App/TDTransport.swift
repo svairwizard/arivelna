@@ -61,6 +61,7 @@ struct TelegramError: LocalizedError {
             return "Telegram ограничил отправку новых сообщений с этого аккаунта."
         case "MESSAGE_ID_INVALID", "REPLY_MESSAGE_ID_INVALID", "REPLY_TO_INVALID":
             return "Исходное сообщение недоступно для ответа."
+        case "REACTION_INVALID", "REACTIONS_TOO_MANY", "REACTION_EMPTY": return ClientError.reactionUnavailable.errorDescription
         case "MESSAGE_TOO_LONG":
             return "Сообщение слишком длинное. Разделите его на несколько частей."
         case "PHONE_CODE_INVALID": return "Неверный код входа."
@@ -78,17 +79,18 @@ struct TelegramError: LocalizedError {
 }
 
 enum ClientError: LocalizedError {
-    case unavailable, timeout, invalidResponse, oversized, unsupportedMedia, protectedContent, proxyUnavailable, replyUnavailable, manualReadUnavailable, storyDownloadIncomplete
+    case reactionUnavailable, unavailable, timeout, invalidResponse, oversized, unsupportedMedia, protectedContent, proxyUnavailable, replyUnavailable, manualReadUnavailable, storyDownloadIncomplete
 
     var errorDescription: String? {
         switch self {
+        case .reactionUnavailable: "Эта реакция недоступна для сообщения."
         case .unavailable: "Подключение к аккаунту недоступно."
         case .timeout: "Telegram долго не отвечает. Проверьте соединение перед повтором."
         case .invalidResponse: "Не удалось обработать ответ Telegram."
         case .oversized: "Файл превышает лимит загрузки приложения."
         case .unsupportedMedia: "Этот формат пока не поддерживается."
         case .protectedContent: "Для этого сообщения недоступно локальное копирование."
-        case .storyDownloadIncomplete: "Telegram не закончил загрузку файла истории. Попробуйте открыть её ещё раз."
+        case .storyDownloadIncomplete: "Telegram не закончил загрузку файла. Попробуйте ещё раз."
         case .proxyUnavailable: "Не удалось включить защищённое подключение. Проверьте параметры MTProto-прокси. Прямое подключение отключено."
         case .replyUnavailable: "Исходное сообщение недоступно для ответа. Можно отменить ответ и отправить текст отдельно."
         case .manualReadUnavailable: "Для этого чата сейчас недоступна ручная отметка прочтения."

@@ -36,6 +36,7 @@ struct ChatListScreen: View {
 
     var body: some View {
         let rows = chats
+        let upcoming = query.isEmpty ? Array(rows.prefix(RecentPages.limit).map(\.id)) : []
         List {
             if query.isEmpty {
                 Button(archived ? "Основные чаты" : "Архив", systemImage: archived ? "tray" : "archivebox") {
@@ -108,6 +109,11 @@ struct ChatListScreen: View {
                     Label("Список чатов", systemImage: "ellipsis.circle")
                 }
             }
+        }
+        .task(id: upcoming) {
+            guard !upcoming.isEmpty else { return }
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            await account.preload(upcoming)
         }
         .task(id: archived) { await run { try await account.listChats(archived: archived) } }
         .task { try? await account.refreshStories() }
@@ -281,59 +287,17 @@ struct ChatScreen: View {
     @State private var botResponse: String?
     @State private var usingBotButton = false
     @State private var loadingOlder = false
+    @State private var topID: Int64?
+    @State private var nearBottom = true
+    @State private var media: MediaSource?
+    @State private var reactionTarget: ChatMessage?
+    @State private var originalText: String?
 
     private var chat: ChatSummary { account.chats[initialChat.id] ?? initialChat }
     private var draft: String { account.drafts.text(for: chat.id) }
 
     var body: some View {
-        let visibleHistory = Dictionary(uniqueKeysWithValues: account.messages.map { ($0.id, $0) })
-        ScrollViewReader { reader in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    if !loading && !account.messages.isEmpty {
-                        Button("Сообщения раньше") {
-                            Task {
-                                guard let first = account.messages.first else { return }
-                                loadingOlder = true
-                                defer { loadingOlder = false }
-                                await run { try await account.loadHistory(chat, before: first.id) }
-                            }
-                        }
-                        .font(.footnote)
-                        .disabled(loadingOlder)
-                        .frame(maxWidth: .infinity)
-                    }
-                    if loading && account.messages.isEmpty { ProgressView().frame(maxWidth: .infinity) }
-                    ForEach(account.messages) { message in
-                        let original = message.reply?.sameChatMessageID.flatMap { visibleHistory[$0] }
-                        messageRow(message, original: original) { id in
-                            reader.scrollTo(id, anchor: .center)
-                        }
-                        .id(message.id)
-                        .onAppear {
-                            if profile == nil { account.viewed(message) }
-                        }
-                    }
-                    Color.clear.frame(height: 1).id("tail")
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-            }
-            .defaultScrollAnchor(.bottom)
-            .scrollDismissesKeyboard(.interactively)
-            .onChange(of: account.messages.last?.id) { previous, last in
-                if let last, previous.map({ last > $0 }) ?? true {
-                    reader.scrollTo("tail", anchor: .bottom)
-                }
-            }
-            .onChange(of: searching) { _, isSearching in
-                if !isSearching, let id = searchJump {
-                    reader.scrollTo(id, anchor: .center)
-                    searchJump = nil
-                }
-            }
-            .refreshable { await run { try await account.loadHistory(chat, before: 0) } }
-        }
+        timeline
         .safeAreaInset(edge: .bottom, spacing: 0) { if !chat.isChannel { composer } }
         .navigationTitle(chat.title)
         .navigationBarTitleDisplayMode(.inline)
@@ -438,6 +402,93 @@ struct ChatScreen: View {
         } message: { Text(error ?? "") }
     }
 
+    private var timeline: some View {
+        let messages = account.currentChatID == chat.id ? account.messages : []
+        let visibleHistory = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) })
+        return ScrollViewReader { reader in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if !loading && account.hasOlder && !messages.isEmpty {
+                        Button(loadingOlder ? "Загрузка…" : "Сообщения раньше") { loadingOlder = true }
+                            .font(.footnote).disabled(loadingOlder).frame(maxWidth: .infinity, minHeight: 32)
+                    }
+                    if loading && messages.isEmpty { ProgressView().frame(maxWidth: .infinity) }
+                    ForEach(messages) { message in
+                        let original = message.reply?.sameChatMessageID.flatMap { visibleHistory[$0] }
+                        messageRow(message, original: original) { id in
+                            reader.scrollTo(id, anchor: .center)
+                        }
+                        .id(message.id)
+                        .onScrollVisibilityChange(threshold: 0.1) { visible in
+                            if visible && profile == nil && !account.settings.ghost.hideRead { account.viewed(message) }
+                        }
+                    }
+                    Color.clear.frame(height: 1).id("tail")
+                }
+                .scrollTargetLayout()
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(.bottom, for: .alignment)
+            .scrollPosition(id: $topID, anchor: .top)
+            .scrollDismissesKeyboard(.interactively)
+            .onScrollGeometryChange(for: Bool.self) { g in
+                g.visibleRect.maxY >= g.contentSize.height - 70
+            } action: { _, close in nearBottom = close }
+            .onScrollGeometryChange(for: Bool.self) { g in
+                g.visibleRect.minY < 320 && g.contentSize.height > g.containerSize.height + 320
+            } action: { _, close in
+                if close && !loading && !loadingOlder && account.hasOlder { loadingOlder = true }
+            }
+            .task(id: loadingOlder) {
+                guard loadingOlder else { return }
+                defer { loadingOlder = false }
+                guard let first = messages.first, account.hasOlder else { return }
+                await run { try await account.loadHistory(chat, before: first.id) }
+            }
+            .onChange(of: loading) { _, busy in
+                if !busy && nearBottom { reader.scrollTo("tail", anchor: .bottom) }
+            }
+            .onChange(of: messages.last?.id) { previous, last in
+                guard !loadingOlder, !account.awayFromLatest, let last else { return }
+                if previous == nil || loading || (nearBottom && last > (previous ?? 0)) ||
+                    (messages.last?.outgoing == true && messages.last?.pending == true) {
+                    reader.scrollTo("tail", anchor: .bottom)
+                }
+            }
+            .onChange(of: searching) { _, isSearching in
+                if !isSearching, let id = searchJump {
+                    reader.scrollTo(id, anchor: .center)
+                    searchJump = nil
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if (!nearBottom || account.awayFromLatest) && !messages.isEmpty {
+                    Button("К последним сообщениям", systemImage: "arrow.down") {
+                        Task {
+                            if account.awayFromLatest { await run { try await account.loadHistory(chat, before: 0) } }
+                            reader.scrollTo("tail", anchor: .bottom)
+                        }
+                    }
+                    .labelStyle(.iconOnly).buttonStyle(.bordered).buttonBorderShape(.circle)
+                    .padding(12).disabled(loadingOlder)
+                }
+            }
+        }
+        .sheet(item: $media) { MediaViewer(account: account, source: $0) }
+        .sheet(item: $reactionTarget) { target in
+            ReactionPicker(account: account, message: target) { emoji, remove in
+                reactionTarget = nil
+                Task { await run { try await account.react(target, emoji: emoji, remove: remove) } }
+            }
+            .presentationDetents([.medium])
+        }
+        .alert("Исходное сообщение", isPresented: isPresent($originalText)) {
+            Button("Закрыть", role: .cancel) {}
+        } message: { Text(verbatim: originalText ?? "") }
+    }
+
     private func messageRow(_ message: ChatMessage, original: ChatMessage?, jump: @escaping (Int64) -> Void) -> some View {
         let target = chat.isChannel ? nil : ReplyTarget(message)
         return HStack {
@@ -456,11 +507,54 @@ struct ChatScreen: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityHint("Переходит к исходному сообщению")
+                    } else if message.reply?.sameChatMessageID != nil && !message.ephemeral {
+                        Button {
+                            Task {
+                                await run {
+                                    let original = try await account.originalReply(for: message)
+                                    originalText = author(of: original) + "\n" + original.preview
+                                }
+                            }
+                        } label: { replyExcerpt(title: "Показать исходное сообщение", text: nil) }
+                        .buttonStyle(.plain)
                     } else {
                         replyExcerpt(title: "Ответ на сообщение", text: nil)
                     }
                 }
-                Text(verbatim: message.preview).font(.body).textSelection(.enabled)
+                if let file = message.attachment, !message.ephemeral, !message.pending, !message.failed {
+                    Button {
+                        media = .message(chat: message.chatID, message: message.id, media: file)
+                    } label: {
+                        Label(file.spoiler ? "Открыть спойлер" : (file.kind == .photo ? "Открыть фото" : "Открыть видео"),
+                              systemImage: file.kind == .photo ? "photo" : "play.rectangle")
+                            .font(.subheadline.weight(.medium)).padding(.vertical, 5)
+                    }
+                    .buttonStyle(.plain)
+                } else if !message.ephemeral && !message.failed && !message.pending &&
+                            (message.contentType == "messagePhoto" || message.contentType == "messageVideo") {
+                    Label("Просмотр недоступен из-за формата или размера", systemImage: "shield.slash")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !message.ephemeral, let formatted = message.formatted {
+                    Text(formatted).font(.body).textSelection(.enabled)
+                } else if message.attachment == nil || !message.text.isEmpty || message.ephemeral || message.failed || message.pending {
+                    Text(verbatim: message.preview).font(.body).textSelection(.enabled)
+                }
+                if !message.reactions.isEmpty && message.canReact {
+                    Button { reactionTarget = message } label: {
+                        HStack(spacing: 5) {
+                            ForEach(message.reactions.prefix(3)) { reaction in
+                                Text("\(reaction.id) \(reaction.count)")
+                                    .font(.caption.weight(reaction.selected ? .bold : .regular))
+                                    .padding(.horizontal, 6).padding(.vertical, 4)
+                                    .background(.primary.opacity(reaction.selected ? 0.17 : 0.06), in: Capsule())
+                            }
+                            if message.reactions.count > 3 { Text("…") }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Открывает список реакций")
+                }
                 if !message.ephemeral, !message.failed, !message.pending,
                    let keyboard = message.botKeyboard, keyboard.isInline {
                     BotKeyboardRows(keyboard: keyboard) { button in
@@ -476,6 +570,11 @@ struct ChatScreen: View {
                     .disabled(usingBotButton)
                 }
                 HStack(spacing: 5) {
+                    if message.canReact && message.reactions.isEmpty {
+                        Button("Реакции", systemImage: "face.smiling") { reactionTarget = message }
+                            .labelStyle(.iconOnly).buttonStyle(.plain)
+                            .font(.subheadline).padding(.trailing, 4)
+                    }
                     if message.edit > 0 { Text("Изменено") }
                     Text(message.date, style: .time)
                     if message.pending { Image(systemName: "clock").accessibilityLabel("Отправляется") }
@@ -491,6 +590,9 @@ struct ChatScreen: View {
             .background(message.outgoing ? Color.accentColor.opacity(0.14) : Color(uiColor: .secondarySystemGroupedBackground),
                         in: RoundedRectangle(cornerRadius: 14))
             .contextMenu {
+                if message.canReact {
+                    Button("Реакции", systemImage: "face.smiling") { reactionTarget = message }
+                }
                 if let target {
                     Button("Ответить", systemImage: "arrowshape.turn.up.left") { startReply(target) }
                 }
@@ -568,6 +670,7 @@ struct ChatScreen: View {
                     Task {
                         defer { sending = false }
                         do {
+                            if account.awayFromLatest { try await account.loadHistory(chat, before: 0) }
                             try await account.sendText(text, to: chat.id, replyTo: target)
                             if draft == text {
                                 account.drafts.set("", for: chat.id)

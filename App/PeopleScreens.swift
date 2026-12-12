@@ -139,6 +139,8 @@ struct MyProfileScreen: View {
                 }
                 .disabled(checkingSession)
                 if let session {
+                    if session.unconfirmed { Label("Вход ожидает подтверждения", systemImage: "exclamationmark.shield") }
+                    if session.platformMismatch { Text("Telegram определил платформу как Android. Проверьте регистрацию приложения на my.telegram.org.") }
                     LabeledContent("IP при входе", value: session.address.isEmpty ? "Недоступен" : session.address)
                         .textSelection(.enabled)
                     if !session.location.isEmpty { LabeledContent("Место по IP", value: session.location) }

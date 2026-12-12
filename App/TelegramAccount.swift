@@ -43,8 +43,8 @@ final class TelegramAccount: Identifiable {
     private var groupHandles = [Int64: String]()
     @ObservationIgnored private let avatars: NSCache<NSNumber, CGImage> = {
         let cache = NSCache<NSNumber, CGImage>()
-        cache.countLimit = 96
-        cache.totalCostLimit = 10 * 1_048_576
+        cache.countLimit = 48
+        cache.totalCostLimit = 4 * 1_048_576
         return cache
     }()
     @ObservationIgnored private var avatarDownloads = [Int64: Task<CGImage?, Never>]()
@@ -53,16 +53,28 @@ final class TelegramAccount: Identifiable {
     private(set) var activeStories = [Int64: ActiveStories]()
     private(set) var currentChatID: Int64?
     private(set) var messages = [ChatMessage]()
+    private(set) var hasOlder = true
+    private(set) var awayFromLatest = false
+    @ObservationIgnored private var recent = RecentPages()
+    @ObservationIgnored private var pendingPrefetch: Int64?
+    @ObservationIgnored private var historyRequest: UUID?
+    @ObservationIgnored private var pendingReactions = Set<Int64>()
+    @ObservationIgnored private var recentExpiry: Task<Void, Never>?
     private(set) var error: String?
     private(set) var isConnectedForUI = false
     private(set) var transportReady = false
     private var didLoadChats = false
+    private var didCleanMedia = false
     private var didLoadArchive = false
     private var didLoadContacts = false
     private var closeInProgress = false
     private var eraseOnClose = false
     private var isRestarting = false
     private var currentStory: StoryKey?
+    @ObservationIgnored private var lastSessionCheck: SessionDiagnostics?
+    @ObservationIgnored private var loginDate: Date?
+    @ObservationIgnored private var sessionErrorCode: String?
+    @ObservationIgnored private var needsSessionCheck = false
     private var offlineTask: Task<Void, Never>?
     private var sentTypingAt: Date?
     private var client: Int32?
@@ -155,7 +167,7 @@ final class TelegramAccount: Identifiable {
                 }
             }
         } else {
-            clearAvatars()
+            clearTransientCaches()
             endStory()
             if isReady && !settings.ghost.hideOnline { setOnline(false) }
             if isReady && !settings.ghost.hideActions { sendTypingCancel() }
@@ -282,7 +294,10 @@ final class TelegramAccount: Identifiable {
         guard let session = result.objects("sessions").first(where: { $0.bool("is_current") }) else {
             throw ClientError.invalidResponse
         }
-        return ActiveSession(session)
+        let current = ActiveSession(session)
+        lastSessionCheck = SessionDiagnostics(session: current, code: nil)
+        loginDate = current.loginDate
+        return current
     }
 
     func authenticate(_ value: String) async throws {
@@ -430,12 +445,48 @@ final class TelegramAccount: Identifiable {
         return result
     }
 
+    private func invalidatePage(_ id: Int64) {
+        recent.remove(id)
+        if pendingPrefetch == id { pendingPrefetch = nil }
+    }
+
+    func preload(_ ids: [Int64]) async {
+        guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+        for id in ids.prefix(RecentPages.limit) {
+            guard !Task.isCancelled, isReady, isConnectedForUI, currentChatID == nil else { return }
+            guard let chat = chats[id], !chat.isSecret, !chat.protectedContent, chat.autoDelete == 0,
+                  recent.get(id) == nil else { continue }
+            pendingPrefetch = id
+            do {
+                var page = try await historyPage(chat, before: 0, count: 40)
+                if page.count < 40, let cursor = page.last?.id, pendingPrefetch == id, currentChatID == nil {
+                    let older = try await historyPage(chat, before: cursor, count: 40 - page.count)
+                    page.append(contentsOf: older)
+                }
+                guard !Task.isCancelled, pendingPrefetch == id, currentChatID == nil, isConnectedForUI else { continue }
+                recent.insert(page, for: chats[id] ?? chat)
+                recentExpiry?.cancel()
+                recentExpiry = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(45)) } catch { return }
+                    self?.recent = RecentPages()
+                }
+            } catch { return }
+        }
+        pendingPrefetch = nil
+    }
+
     func enterChat(_ chat: ChatSummary) async throws {
         guard !chat.isSecret else { throw ClientError.protectedContent }
         if currentChatID != chat.id {
+            pendingPrefetch = nil
+            historyRequest = nil
             currentChatID = chat.id
-            messages = []
+            let live = chats[chat.id] ?? chat
+            messages = live.autoDelete == 0 && !live.protectedContent ? recent.get(chat.id) ?? [] : []
+            invalidatePage(chat.id)
             sentTypingAt = nil
+            hasOlder = true
+            awayFromLatest = false
         }
         try await loadHistory(chat, before: 0)
     }
@@ -444,32 +495,90 @@ final class TelegramAccount: Identifiable {
         guard currentChatID == chatID else { return }
         drafts.flush()
         if !settings.ghost.hideActions { sendTypingCancel() }
+        historyRequest = nil
         currentChatID = nil
         messages = []
+        awayFromLatest = false
+    }
+
+    private func historyPage(_ chat: ChatSummary, before cursor: Int64, count: Int) async throws -> [ChatMessage] {
+        let raw = try await request(td("getChatHistory", [
+            "chat_id": chat.id, "from_message_id": cursor, "offset": 0,
+            "limit": count + (cursor == 0 ? 0 : 1), "only_local": false
+        ]))
+        try Task.checkCancellation()
+        guard raw.type == "messages" else { throw ClientError.invalidResponse }
+        return HistoryPage.decode(raw.objects("messages"), chat: chats[chat.id] ?? chat, before: cursor, count: count)
     }
 
     func loadHistory(_ chat: ChatSummary, before: Int64) async throws {
+        guard historyRequest == nil, currentChatID == chat.id else { return }
+        let token = UUID()
+        historyRequest = token
+        defer { if historyRequest == token { historyRequest = nil } }
         var cursor = before
-        var remaining = 40
-        // TDLib may return a short cached page before it can load the next page.
+        var batch = [ChatMessage]()
+        var reachedStart = false
         for _ in 0..<8 {
-            try Task.checkCancellation()
-            guard currentChatID == chat.id, remaining > 0 else { return }
-            let raw = try await request(td("getChatHistory", [
-                "chat_id": chat.id, "from_message_id": cursor,
-                "offset": 0, "limit": remaining, "only_local": false
-            ]))
-            try Task.checkCancellation()
-            guard currentChatID == chat.id else { return }
-            let liveChat = chats[chat.id] ?? chat
-            let page = raw.objects("messages").map { ChatMessage($0, chat: liveChat) }
-                .filter { $0.chatID == chat.id && $0.id > 0 && (cursor == 0 || $0.id < cursor) }
-            guard let oldest = page.map(\.id).min() else { return }
-            merge(page, loadingOlder: before != 0)
-            if archives(liveChat) { history.ingest(page, chat: liveChat) }
-            remaining -= Set(page.map(\.id)).count
+            let page = try await historyPage(chat, before: cursor, count: 40 - batch.count)
+            guard historyRequest == token, currentChatID == chat.id else { return }
+            guard let oldest = page.map(\.id).min() else { reachedStart = true; break }
+            batch.append(contentsOf: page)
+            if before == 0 && messages.isEmpty { merge(page) }
+            if batch.count >= 40 { break }
             cursor = oldest
         }
+        guard historyRequest == token else { return }
+        if before == 0 && awayFromLatest && !batch.isEmpty {
+            messages = []
+            awayFromLatest = false
+        }
+        if before > 0 || messages.count <= 40 { hasOlder = !reachedStart }
+        merge(batch, loadingOlder: before > 0)
+        let live = chats[chat.id] ?? chat
+        if archives(live) { history.ingest(batch, chat: live) }
+    }
+
+    func originalReply(for message: ChatMessage) async throws -> ChatMessage {
+        guard message.chatID == currentChatID, let id = message.reply?.sameChatMessageID else {
+            throw ClientError.replyUnavailable
+        }
+        let raw = try await request(td("getRepliedMessage", ["chat_id": message.chatID, "message_id": message.id]))
+        let result = ChatMessage(raw, chat: chats[message.chatID])
+        guard result.id == id, result.chatID == currentChatID, result.chatID == message.chatID,
+              !result.ephemeral, !result.pending, !result.failed else { throw ClientError.replyUnavailable }
+        return result
+    }
+
+    func availableReactions(_ message: ChatMessage) async throws -> [String] {
+        guard message.chatID == currentChatID, message.canReact else { throw ClientError.reactionUnavailable }
+        let raw = try await request(td("getMessageAvailableReactions", [
+            "chat_id": message.chatID, "message_id": message.id, "row_size": 8
+        ]))
+        return BasicReaction.available(raw)
+    }
+
+    func react(_ message: ChatMessage, emoji: String, remove: Bool) async throws {
+        guard message.chatID == currentChatID, pendingReactions.insert(message.id).inserted else { return }
+        defer { pendingReactions.remove(message.id) }
+        if !remove {
+            guard try await availableReactions(message).contains(emoji) else { throw ClientError.reactionUnavailable }
+        }
+        try Task.checkCancellation()
+        guard message.chatID == currentChatID, let live = messages.first(where: { $0.id == message.id }),
+              live.reactions.contains(where: { $0.id == emoji && $0.selected }) == remove else { return }
+        _ = try await request(BasicReaction.request(for: live, emoji: emoji, remove: remove))
+        returnOfflineIfNeeded()
+    }
+
+    func checkAttachment(_ media: DisplayMedia, message: Int64, chat: Int64) async throws {
+        guard currentChatID == chat, let summary = chats[chat], !summary.isSecret, summary.autoDelete == 0 else {
+            throw ClientError.unsupportedMedia
+        }
+        let raw = try await request(td("getMessage", ["chat_id": chat, "message_id": message]))
+        let fresh = ChatMessage(raw, chat: chats[chat] ?? summary)
+        guard fresh.id == message, fresh.chatID == chat, !fresh.ephemeral, !fresh.failed, !fresh.pending,
+              fresh.attachment == media, !media.isStory else { throw ClientError.unsupportedMedia }
     }
 
     func searchLocal(_ query: String, in chat: ChatSummary) -> [ChatMessage] {
@@ -606,7 +715,14 @@ final class TelegramAccount: Identifiable {
         try await sendText(message.displayText, to: chatID)
     }
 
-    func clearAvatars() {
+    func clearTransientCaches() {
+        pendingPrefetch = nil
+        recentExpiry?.cancel()
+        recent = RecentPages()
+        clearAvatars()
+    }
+
+    private func clearAvatars() {
         for task in avatarDownloads.values { task.cancel() }
         avatarDownloads.removeAll()
         avatars.removeAllObjects()
@@ -649,7 +765,7 @@ final class TelegramAccount: Identifiable {
         return nil
     }
 
-    func downloadStory(_ media: StoryMedia) async throws -> URL {
+    func downloadMedia(_ media: DisplayMedia) async throws -> URL {
         let command = td("downloadFile", [
             "file_id": media.fileID, "priority": 16, "offset": 0, "limit": media.byteLimit + 1, "synchronous": true
         ])
@@ -664,7 +780,7 @@ final class TelegramAccount: Identifiable {
         }
     }
 
-    func releaseStory(_ media: StoryMedia) {
+    func releaseMedia(_ media: DisplayMedia) {
         post(td("cancelDownloadFile", ["file_id": media.fileID, "only_if_pending": false]))
         post(td("deleteFile", ["file_id": media.fileID]))
     }
@@ -811,8 +927,11 @@ final class TelegramAccount: Identifiable {
             ("ignore_inline_thumbnails", true),
             ("use_pfs", true),
             ("use_storage_optimizer", true),
-            ("storage_max_files_size", 192 * 1_048_576),
-            ("storage_max_file_count", 512),
+            // This option is in KiB. optimizeStorage.size and downloadFile.limit use bytes.
+            ("storage_max_files_size", 8 * 1024),
+            ("storage_max_file_count", 32),
+            ("storage_immunity_delay", 120),
+            ("storage_max_time_from_last_access", 3600),
             ("xgram_proxy_only", proxy != nil)
         ]
         for (name, value) in safeOptions { setOption(name, value) }
@@ -885,8 +1004,32 @@ final class TelegramAccount: Identifiable {
     private func prepareAuthorizedAccount() {
         guard isReady, isConnectedForUI else { return }
         if !settings.ghost.hideOnline { setOnline(true) }
+        if !didCleanMedia {
+            didCleanMedia = true
+            // Clear abandoned downloads once, keeping a grace period for in-flight work.
+            post(td("optimizeStorage", [
+                "size": 0, "ttl": 0, "count": 0, "immunity_delay": 180, "chat_limit": 0,
+                "file_types": ["fileTypePhoto", "fileTypeVideo", "fileTypePhotoStory",
+                               "fileTypeVideoStory", "fileTypeProfilePhoto"].map { td($0) }
+            ]))
+        }
+        if needsSessionCheck {
+            needsSessionCheck = false
+            Task { [weak self] in
+                guard let self, let session = try? await currentSession(), isReady else { return }
+                let fresh = session.loginDate.map { abs($0.timeIntervalSinceNow) < 300 } ?? false
+                if session.unconfirmed || (fresh && session.platformMismatch) {
+                    var note = "Проверьте этот вход в разделе «Устройства» на уже авторизованном устройстве."
+                    if session.unconfirmed { note += " На момент проверки вход ещё не подтверждён." }
+                    if session.platformMismatch {
+                        note += " Telegram указал Android для входа с iPhone. Проверьте платформу зарегистрированного приложения на my.telegram.org."
+                    }
+                    error = note
+                }
+            }
+        }
         Task { [weak self] in
-            guard let self, let user = try? await self.request(td("getMe")) else { return }
+            guard let self, let user = try? await self.request(td("getMe")), self.isReady else { return }
             self.myUserID = user.int("id")
             self.rememberUser(user)
         }
@@ -967,7 +1110,14 @@ final class TelegramAccount: Identifiable {
         guard let client, !sessionEnded, isConnectedForUI, transportReady, !closeInProgress, settings.ghost.permits(body.type) else {
             throw ClientError.unavailable
         }
-        return try await TDTransport.shared.ask(client, body, seconds: seconds)
+        do {
+            return try await TDTransport.shared.ask(client, body, seconds: seconds)
+        } catch let failure as TelegramError {
+            if self.client == client, let reason = SessionDiagnostics.knownCode(failure.token) {
+                sessionErrorCode = reason
+            }
+            throw failure
+        }
     }
 
     private func post(_ body: TDObject) {
@@ -983,18 +1133,10 @@ final class TelegramAccount: Identifiable {
     }
 
     private func merge(_ incoming: [ChatMessage], loadingOlder: Bool = false) {
-        guard !incoming.isEmpty else { return }
-        var byID = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) })
-        for message in incoming where message.id != 0 && message.chatID == currentChatID {
-            if let stored = byID[message.id], stored.edit > message.edit { continue }
-            byID[message.id] = message
-        }
-        messages = byID.values.sorted { $0.id < $1.id }
-        let excess = messages.count - 400
-        if excess > 0 {
-            if loadingOlder { messages.removeLast(excess) }
-            else { messages.removeFirst(excess) }
-        }
+        guard let currentChatID, !incoming.isEmpty else { return }
+        let trimmed = HistoryPage.merge(incoming, into: &messages, chatID: currentChatID, older: loadingOlder)
+        if trimmed && loadingOlder { awayFromLatest = true }
+        if trimmed && !loadingOlder { hasOlder = true }
     }
 
     private func update(_ object: TDObject) {
@@ -1030,12 +1172,25 @@ final class TelegramAccount: Identifiable {
         case "updateChatIsMarkedAsUnread":
             chats[chat]?.markedUnread = object.bool("is_marked_as_unread")
         case "updateChatHasProtectedContent":
+            invalidatePage(chat)
             chats[chat]?.protectedContent = object.bool("has_protected_content")
         case "updateChatMessageAutoDeleteTime":
+            invalidatePage(chat)
             let ttl = object.int("message_auto_delete_time")
             chats[chat]?.autoDelete = ttl
-            if ttl > 0 { history.forgetChat(chat) }
+            if ttl > 0 {
+                history.forgetChat(chat)
+                if chat == currentChatID {
+                    historyRequest = nil
+                    for index in messages.indices {
+                        messages[index].ephemeral = true
+                        messages[index].attachment = nil
+                        messages[index].formatted = nil
+                    }
+                }
+            }
         case "updateChatLastMessage":
+            invalidatePage(chat)
             guard var summary = chats[chat] else { return }
             summary.order = 0
             summary.archivedOrder = 0
@@ -1053,14 +1208,21 @@ final class TelegramAccount: Identifiable {
             if let index = messages.firstIndex(where: { $0.id == object.int("old_message_id") && $0.chatID == message.chatID }) {
                 messages.remove(at: index)
             }
-            if message.chatID == currentChatID { merge([message]) }
+            invalidatePage(message.chatID)
+            if message.chatID == currentChatID && !awayFromLatest { merge([message]) }
             if archives(summary) { history.ingest([message], chat: summary) }
             if object.type == "updateMessageSendFailed", message.chatID != currentChatID {
                 error = message.failureDescription
             } else if object.type == "updateMessageSendSucceeded" {
                 returnOfflineIfNeeded()
             }
+        case "updateMessageInteractionInfo":
+            invalidatePage(chat)
+            if chat == currentChatID, let index = messages.firstIndex(where: { $0.id == object.int("message_id") }) {
+                messages[index].reactions = BasicReaction.counts(object.object("interaction_info"))
+            }
         case "updateMessageContent", "updateMessageEdited":
+            invalidatePage(chat)
             let id = object.int("message_id")
             let content = object.object("new_content")
             let edit = object.type == "updateMessageEdited" ? object.int("edit_date") : nil
@@ -1072,9 +1234,14 @@ final class TelegramAccount: Identifiable {
             }
             if archiveSettings.includes(chat) { history.edited(chat: chat, id: id, content: content, edit: edit) }
         case "updateDeleteMessages":
+            invalidatePage(chat)
             let ids = (object["message_ids"] as? [NSNumber] ?? []).map(\.int64Value)
             if object.bool("from_cache") { return }
-            if chat == currentChatID { messages.removeAll { ids.contains($0.id) } }
+            if chat == currentChatID {
+                historyRequest = nil
+                let deleted = Set(ids)
+                messages.removeAll { deleted.contains($0.id) }
+            }
             if archiveSettings.includes(chat) && object.bool("is_permanent") { history.deleted(chat: chat, ids: ids) }
         case "updateChatActiveStories":
             let story = ActiveStories(object.object("active_stories"))
@@ -1118,11 +1285,13 @@ final class TelegramAccount: Identifiable {
         case "authorizationStateWaitOtherDeviceConfirmation":
             authorizationDetail = state.string("link")
         case "authorizationStateReady":
+            needsSessionCheck = true
             prepareAuthorizedAccount()
         case "authorizationStateLoggingOut":
             guard !eraseOnClose, !sessionEnded else { break }
             var update = settings
             update.sessionEnded = true
+            update.lastDisconnect = SessionDiagnostics(previous: lastSessionCheck, loginDate: loginDate, code: sessionErrorCode)
             settings = update
             try? LocalVault.save(update, name: "settings.\(id.uuidString)")
             isRestarting = false
@@ -1130,13 +1299,18 @@ final class TelegramAccount: Identifiable {
             drafts.flush()
             updateProxyStatusTimer()
         case "authorizationStateClosed":
-            clearAvatars()
+            clearTransientCaches()
             groupHandles = [:]
+            currentStory = nil
+            loginDate = nil
+            lastSessionCheck = nil
+            sessionErrorCode = nil
             client = nil
             closeInProgress = false
             transportReady = false
             connection = ""
             currentChatID = nil
+            historyRequest = nil
             messages = []
             chats = [:]
             people = [:]

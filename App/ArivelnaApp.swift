@@ -6,6 +6,8 @@ struct ArivelnaApp: App {
     @Environment(\.scenePhase) private var phase
     @State private var curtain = PrivacyCurtain()
 
+    init() { MediaSafety.removeInterruptedExports() }
+
     var body: some Scene {
         WindowGroup {
             Group {
@@ -174,7 +176,7 @@ private struct AccountSwitcher: View {
                     hub.select(account.id)
                 } label: {
                     Label(account.displayName.isEmpty ? "Аккаунт \(index + 1)" : account.displayName,
-                          systemImage: hub.selectedID == account.id ? "checkmark" : "person")
+                          systemImage: account.sessionEnded ? "exclamationmark.shield" : (hub.selectedID == account.id ? "checkmark" : "person"))
                 }
             }
             Button("Добавить аккаунт", systemImage: "person.badge.plus", action: addAccount)
@@ -242,7 +244,7 @@ struct DeviceProfileSheet: View {
                 } header: {
                     Text("Данные для Telegram")
                 } footer: {
-                    Text("Этот профиль будет использован при подключении аккаунта.")
+                    Text("Этот профиль будет использован при подключении аккаунта. Укажите корректную платформу и версию приложения.")
                 }
                 if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
             }
@@ -275,6 +277,15 @@ private struct LoginScreen: View {
                 switch account.sessionEnded ? "sessionEnded" : account.authorization {
                 case "sessionEnded":
                     Label("Telegram завершил эту сессию.", systemImage: "exclamationmark.shield")
+                    if let info = account.settings.lastDisconnect {
+                        if let elapsed = info.elapsedSeconds {
+                            LabeledContent("Время с момента входа", value: Duration.seconds(elapsed).formatted(.units(allowed: [.hours, .minutes, .seconds])))
+                        }
+                        if let code = info.code { LabeledContent("Ответ Telegram", value: code) }
+                        else { Text("Telegram не передал точную причину отключения клиенту.").font(.footnote) }
+                        if info.unconfirmed == true { Text("При последней проверке сессия ожидала подтверждения.") }
+                        if info.platformMismatch == true { Text("При последней проверке Telegram указал Android для iPhone. Проверьте настройки приложения на my.telegram.org.") }
+                    }
                     Text("Проверьте раздел «Устройства» в официальном Telegram. Если отключение было ошибочным, сообщите об этом через уведомление Telegram или обратитесь в поддержку.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Link("Поддержка Telegram", destination: URL(string: "https://telegram.org/support")!)

@@ -52,6 +52,36 @@ struct TelegramUser: Identifiable, Equatable {
     }
 }
 
+struct SessionDiagnostics: Codable, Equatable {
+    let unconfirmed: Bool?
+    let platformMismatch: Bool?
+    let elapsedSeconds: Int?
+    let code: String?
+
+    init(session: ActiveSession?, code: String?, now: Date = .now) {
+        unconfirmed = session?.unconfirmed
+        platformMismatch = session?.platformMismatch
+        if let date = session?.loginDate, date <= now {
+            elapsedSeconds = Int(now.timeIntervalSince(date))
+        } else { elapsedSeconds = nil }
+        self.code = Self.knownCode(code)
+    }
+
+    init(previous: SessionDiagnostics?, loginDate: Date?, code: String?, now: Date = .now) {
+        unconfirmed = previous?.unconfirmed
+        platformMismatch = previous?.platformMismatch
+        if let date = loginDate, date <= now { elapsedSeconds = Int(now.timeIntervalSince(date)) }
+        else { elapsedSeconds = nil }
+        self.code = Self.knownCode(code)
+    }
+
+    static func knownCode(_ code: String?) -> String? {
+        guard let code, ["SESSION_REVOKED", "SESSION_EXPIRED", "AUTH_KEY_UNREGISTERED",
+                         "AUTH_KEY_DUPLICATED", "USER_DEACTIVATED", "USER_DEACTIVATED_BAN"].contains(code) else { return nil }
+        return code
+    }
+}
+
 struct ActiveSession {
     let address: String
     let location: String
@@ -60,8 +90,14 @@ struct ActiveSession {
     let platform: String
     let system: String
     let version: String
+    let unconfirmed: Bool
+    let loginDate: Date?
+    var platformMismatch: Bool { platform.localizedCaseInsensitiveContains("android") }
 
     init(_ raw: TDObject) {
+        unconfirmed = raw.bool("is_unconfirmed")
+        let login = raw.int("log_in_date")
+        loginDate = login > 0 ? Date(timeIntervalSince1970: TimeInterval(login)) : nil
         address = raw.string("ip_address")
         location = raw.string("location")
         application = raw.string("application_name")
@@ -215,6 +251,10 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     let reply: MessageReplyReference?
     var contentType = ""
     var hasStoryPreview: Bool?
+    var reactions = [BasicReaction]()
+    var formatted: AttributedString?
+    var attachment: DisplayMedia?
+    var canReact: Bool { id > 0 && !ephemeral && !pending && !failed && chatID != 0 }
 
     private enum CodingKeys: String, CodingKey {
         case id, chatID, senderID, outgoing, timestamp, edit, text, ephemeral, pending, failed
@@ -241,6 +281,7 @@ struct ChatMessage: Identifiable, Codable, Hashable {
         if failed {
             failureDescription = TelegramError(state.object("error")).errorDescription
         }
+        reactions = BasicReaction.counts(raw.object("interaction_info"))
         apply(raw.object("content"))
         botKeyboard = BotKeyboard(raw.object("reply_markup"))
     }
@@ -254,10 +295,22 @@ struct ChatMessage: Identifiable, Codable, Hashable {
         default:
             text = content.bool("has_spoiler") ? "" : formatted.plainText
         }
+        self.formatted = ephemeral ? nil : SafeFormatting.render(formatted, text: text)
+        attachment = nil
         contentType = content.type
         let previewType = content.object("link_preview").object("type").type
         hasStoryPreview = previewType == "linkPreviewTypeStory" || previewType == "linkPreviewTypeStoryAlbum" ? true : nil
         ephemeral = ephemeral || content.bool("is_secret") || content.type == "messagePaidMedia"
+        if !ephemeral, ["messagePhoto", "messageVideo"].contains(content.type) {
+            attachment = DisplayMedia(content)
+        }
+    }
+
+    mutating func discardPresentationData() {
+        botKeyboard = nil
+        reactions = []
+        formatted = nil
+        attachment = nil
     }
 
     var preview: String {
@@ -338,17 +391,23 @@ struct ActiveStories: Identifiable {
     }
 }
 
-struct StoryMedia {
+struct DisplayMedia: Hashable {
     enum Kind { case photo, video }
 
     let kind: Kind
     let fileID: Int64
     let byteLimit: Int64
+    private let directory: MediaDirectory
+    let spoiler: Bool
+    var isStory: Bool { directory == .stories }
 
     init?(_ content: TDObject) {
+        guard !content.bool("is_secret") else { return nil }
+        spoiler = content.bool("has_spoiler")
         let file: TDObject
         switch content.type {
-        case "storyContentPhoto":
+        case "storyContentPhoto", "messagePhoto":
+            directory = content.type == "storyContentPhoto" ? .stories : .photos
             kind = .photo
             byteLimit = 10 * 1_048_576
             let sizes = content.object("photo").objects("sizes").filter {
@@ -359,10 +418,18 @@ struct StoryMedia {
                 return nil
             }
             file = size.object("photo")
-        case "storyContentVideo":
+        case "storyContentVideo", "messageVideo":
+            directory = content.type == "storyContentVideo" ? .stories : .videos
             kind = .video
             byteLimit = 30 * 1_048_576
-            let files = ["alternative_video", "video"].map { content.object($0).object("video") }
+            let storyVideo = content.type == "storyContentVideo"
+            let fields = storyVideo ? ["video", "alternative_video"] : ["video"]
+            let files = fields.compactMap { name -> TDObject? in
+                let video = content.object(name)
+                guard video.int("duration") <= (storyVideo ? 65 : 180),
+                      video.int("width") <= 4096, video.int("height") <= 4096 else { return nil }
+                return video.object("video")
+            }
             guard let video = files.first(where: { $0.int("id") > 0 && max($0.int("size"), $0.int("expected_size")) <= 30 * 1_048_576 }) else {
                 return nil
             }
@@ -371,10 +438,11 @@ struct StoryMedia {
             return nil
         }
         fileID = file.int("id")
+        guard file.type == "file", fileID > 0, fileID <= Int32.max else { return nil }
     }
 
     func checkedFile(_ file: TDObject, database: URL, media: URL) throws -> URL {
-        try MediaDirectory.stories.checkedFile(file, id: fileID, limit: byteLimit, database: database, media: media)
+        try directory.checkedFile(file, id: fileID, limit: byteLimit, database: database, media: media)
     }
 }
 
@@ -396,7 +464,7 @@ struct AvatarPhoto: Hashable, Codable {
 }
 
 private enum MediaDirectory: String {
-    case stories
+    case stories, photos, videos
     case avatars = "profile_photos"
 
     func checkedFile(_ file: TDObject, id fileID: Int64, limit byteLimit: Int64, database: URL, media: URL) throws -> URL {
@@ -405,7 +473,7 @@ private enum MediaDirectory: String {
         guard file.type == "file", file.int("id") == fileID, path.hasPrefix("/") else { throw ClientError.storyDownloadIncomplete }
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
         let directories = [database, media].map { $0.resolvingSymlinksInPath().appending(path: rawValue).path }
-        guard directories.contains(url.deletingLastPathComponent().path) else { throw ClientError.unsupportedMedia }
+        guard directories.contains(url.deletingLastPathComponent().path), url.lastPathComponent == URL(fileURLWithPath: path).lastPathComponent else { throw ClientError.unsupportedMedia }
         let attributes = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
         let bytes = Int64(attributes.fileSize ?? 0)
         guard max(bytes, file.int("size"), file.int("expected_size"), local.int("downloaded_size")) <= byteLimit else { throw ClientError.oversized }
@@ -418,11 +486,11 @@ private enum MediaDirectory: String {
 
 struct StoryViewData {
     let caption: String
-    let media: StoryMedia?
+    let media: DisplayMedia?
 
     init(_ raw: TDObject) {
         caption = raw.object("caption").plainText
-        media = StoryMedia(raw.object("content"))
+        media = DisplayMedia(raw.object("content"))
     }
 }
 

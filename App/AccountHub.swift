@@ -119,7 +119,7 @@ final class AccountHub {
         guard accounts.contains(where: { $0.id == id }) else { return }
         if selectedID != id {
             selected?.drafts.flush()
-            selected?.clearAvatars()
+            selected?.clearTransientCaches()
         }
         selectedID = id
         defaults.set(id.uuidString, forKey: "account.selected")

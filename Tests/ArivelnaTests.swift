@@ -125,6 +125,15 @@ final class ArivelnaTests: XCTestCase {
     }
 
     func testFourIndependentRealTDLibInstances() async throws {
+        try await checkFourClients(rounds: 1)
+    }
+
+    func testFourClientsRemainIndependentBeyondTwoMinutesOffline() async throws {
+        try await checkFourClients(rounds: 14)
+    }
+
+    private func checkFourClients(rounds: Int) async throws {
+        XCTAssertEqual(AccountHub.maximumAccounts, 4)
         let transport = TDTransport.shared
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         _ = try LocalVault.protectedDirectory(root)
@@ -170,6 +179,14 @@ final class ArivelnaTests: XCTestCase {
                 XCTAssertTrue(added.bool("is_enabled"))
                 XCTAssertEqual(added.string("comment"), MTProtoProxy.managedComment)
             }
+        }
+        for round in 0..<rounds {
+            if round > 0 { try await Task.sleep(for: .seconds(10)) }
+            for client in clients {
+                let state = try await transport.ask(client, td("getAuthorizationState"))
+                XCTAssertEqual(state.type, "authorizationStateWaitPhoneNumber")
+            }
+            XCTAssertTrue(closed.isEmpty)
         }
         for client in clients { transport.post(client, td("close")) }
         for _ in 0..<50 where closed.count != clients.count { try await Task.sleep(for: .milliseconds(50)) }
@@ -451,7 +468,7 @@ final class ArivelnaTests: XCTestCase {
         let stories = try LocalVault.protectedDirectory(database.appending(path: "stories"))
         let path = stories.appending(path: "sample.jpg")
         try Data([1, 2, 3]).write(to: path)
-        let media = try XCTUnwrap(StoryMedia(td("storyContentPhoto", [
+        let media = try XCTUnwrap(DisplayMedia(td("storyContentPhoto", [
             "photo": td("photo", ["sizes": [td("photoSize", ["width": 720, "height": 1280, "photo": td("file", ["id": 21])])]])
         ])))
         let local = td("localFile", ["path": path.path, "is_downloading_completed": true])
@@ -470,6 +487,34 @@ final class ArivelnaTests: XCTestCase {
         XCTAssertEqual(try MediaSafety.stripJPEGMetadata(source),
                        Data([0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x33, 0xFF, 0x00, 0x38, 0xFF, 0xD9]))
         XCTAssertThrowsError(try MediaSafety.stripJPEGMetadata(source.dropLast(3)))
+    }
+
+    func testRotatedVideoStoryKeepsPortraitAudioAndChangingFrames() async throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "rotated-story", withExtension: "mp4"))
+        let path = try await MediaSafety.video(fixture)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let output = AVURLAsset(url: path)
+        let tracks = try await output.load(.tracks)
+        XCTAssertEqual(tracks.filter { $0.mediaType == .audio }.count, 1)
+        XCTAssertEqual(tracks.filter { $0.mediaType == .video }.count, 1)
+        let duration = try await output.load(.duration)
+        XCTAssertEqual(duration.seconds, 2, accuracy: 0.1)
+        let generator = AVAssetImageGenerator(asset: output)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 20)
+        generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 20)
+        for i in [1, 3] {
+            let frame = try await generator.image(at: CMTime(value: Int64(i), timescale: 2)).image
+            XCTAssertGreaterThan(frame.height, frame.width)
+            XCTAssertEqual(Double(frame.width) / Double(frame.height), 9.0 / 16.0, accuracy: 0.02)
+            let context = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+                bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            context.draw(frame, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            let pixel = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+            XCTAssertGreaterThan(pixel[i == 1 ? 0 : 2], 180)
+            XCTAssertLessThan(pixel[i == 1 ? 2 : 0], 70)
+        }
+        XCTAssertNil(try Data(contentsOf: path).range(of: Data("ArivelnaPrivateTag".utf8)))
     }
 
     func testStoryVideoIsPlayableWithoutSourceTags() async throws {

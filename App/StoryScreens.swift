@@ -51,7 +51,7 @@ struct StoryChooser: View {
             .navigationTitle(account.chats[source.id]?.title ?? "Истории")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
-            .sheet(item: $selected) { StoryScreen(account: account, key: $0, viewing: viewing) }
+            .sheet(item: $selected) { MediaViewer(account: account, source: .story($0, viewing)) }
             .confirmationDialog("Просмотр будет виден автору. Включить Ghost Mode?", isPresented: $confirmStory, titleVisibility: .visible) {
                 Button("Включить и открыть") {
                     let story = pending
@@ -67,80 +67,143 @@ struct StoryChooser: View {
     }
 }
 
-private struct StoryScreen: View {
+enum MediaSource: Identifiable {
+    case story(StoryKey, StoryViewing)
+    case message(chat: Int64, message: Int64, media: DisplayMedia)
+
+    var id: String {
+        switch self {
+        case .story(let key, _): "story/\(key.id)"
+        case .message(let chat, let message, _): "message/\(chat)/\(message)"
+        }
+    }
+}
+
+struct MediaViewer: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
     let account: TelegramAccount
-    let key: StoryKey
-    let viewing: StoryViewing
-    @State private var story: StoryViewData?
+    let source: MediaSource
+    @State private var caption = ""
     @State private var image: UIImage?
     @State private var player: AVPlayer?
     @State private var playbackFile: URL?
     @State private var error: String?
+    @State private var visible = true
+
+    private var title: String {
+        switch source {
+        case .story(_, let mode): mode.hidesView(account.settings.ghost) ? "История · Режим призрака" : "История"
+        case .message(_, _, let media): media.kind == .photo ? "Фото" : "Видео"
+        }
+    }
+
+    private var valid: Bool {
+        guard account.isReady else { return false }
+        if case .message(let chat, let id, let media) = source {
+            return account.currentChatID == chat && account.messages.contains {
+                $0.id == id && $0.chatID == chat && !$0.ephemeral && $0.attachment == media
+            }
+        }
+        return true
+    }
 
     var body: some View {
         NavigationStack {
             VStack {
-                if let image {
-                    Image(uiImage: image).resizable().scaledToFit().accessibilityLabel("Фото истории")
+                if let error {
+                    ContentUnavailableView("Не удалось открыть", systemImage: "exclamationmark.circle", description: Text(error))
+                } else if let image {
+                    Image(uiImage: image).resizable().scaledToFit().accessibilityLabel("Фото")
                 } else if let player {
                     VideoPlayer(player: player)
-                } else if let error {
-                    ContentUnavailableView("История недоступна", systemImage: "exclamationmark.circle", description: Text(error))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.failedToPlayToEndTimeNotification,
+                                                                        object: player.currentItem)) { _ in
+                            error = "Не удалось воспроизвести видео."
+                            stop()
+                        }
                 } else {
-                    ProgressView("Загрузка истории")
+                    ProgressView("Проверка и подготовка файла")
                 }
-                if let caption = story?.caption, !caption.isEmpty {
+                if !caption.isEmpty {
                     ScrollView { Text(verbatim: caption).frame(maxWidth: .infinity, alignment: .leading).padding() }
                         .frame(maxHeight: 140)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding()
-            .navigationTitle(viewing.hidesView(account.settings.ghost) ? "История · Режим призрака" : "История")
+            .padding(.vertical, 8)
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
             .task { await prepare() }
-            .onDisappear {
-                if viewing == .accountDefault { account.endStory() }
-                player?.pause()
-                player?.replaceCurrentItem(with: nil)
-                player = nil
-                if let playbackFile { try? FileManager.default.removeItem(at: playbackFile) }
-                playbackFile = nil
+            .onChange(of: valid) { _, available in
+                if !available { stop(); dismiss() }
             }
+            .onChange(of: phase) { _, next in
+                if next != .active { player?.pause() }
+                if next == .background { stop(); dismiss() }
+            }
+            .onDisappear { stop() }
         }
+    }
+
+    private func stop() {
+        visible = false
+        if case .story(_, .accountDefault) = source { account.endStory() }
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+        image = nil
+        if let playbackFile { try? FileManager.default.removeItem(at: playbackFile) }
+        playbackFile = nil
     }
 
     private func prepare() async {
         do {
-            let result = try await account.story(key)
+            let media: DisplayMedia
+            switch source {
+            case .story(let key, _):
+                let result = try await account.story(key)
+                guard let file = result.media, file.isStory else { throw ClientError.unsupportedMedia }
+                caption = result.caption
+                media = file
+            case .message(let chat, let id, let file):
+                guard !file.isStory, valid else { throw ClientError.unsupportedMedia }
+                try await account.checkAttachment(file, message: id, chat: chat)
+                media = file
+            }
             try Task.checkCancellation()
-            story = result
-            guard let media = result.media else { throw ClientError.unsupportedMedia }
-            defer { account.releaseStory(media) }
-            let source = try await account.downloadStory(media)
+            guard valid, visible else { return }
+            defer { account.releaseMedia(media) }
+            let file = try await account.downloadMedia(media)
             switch media.kind {
             case .photo:
-                let bitmap = try await MediaSafety.photo(source, avatar: false)
+                let bitmap = try await MediaSafety.photo(file, avatar: false)
                 try Task.checkCancellation()
+                guard valid, visible else { return }
                 image = UIImage(cgImage: bitmap)
             case .video:
-                let playback = try await MediaSafety.video(source)
-                if Task.isCancelled {
+                let playback = try await MediaSafety.video(file, story: media.isStory)
+                guard !Task.isCancelled, valid, visible, phase == .active else {
                     try? FileManager.default.removeItem(at: playback)
+                    dismiss()
                     return
                 }
                 playbackFile = playback
                 let video = AVPlayer(url: playback)
                 video.allowsExternalPlayback = false
                 player = video
+                video.play()
             }
-            try Task.checkCancellation()
-            account.storyDisplayed(key, viewing: viewing)
+            if case .story(let key, let mode) = source { account.storyDisplayed(key, viewing: mode) }
         } catch is CancellationError {
+        } catch let failure as ClientError {
+            error = failure.localizedDescription
+        } catch let failure as TelegramError {
+            error = failure.localizedDescription
         } catch {
-            self.error = error.localizedDescription
+            self.error = "Не удалось проверить или очистить файл. Показ заблокирован."
         }
     }
 }
@@ -231,21 +294,74 @@ enum MediaSafety {
         return index
     }
 
-    @MainActor static func video(_ url: URL) async throws -> URL {
+    static let videoDirectory = FileManager.default.temporaryDirectory.appending(path: "ArivelnaPlayback", directoryHint: .isDirectory)
+
+    static func removeInterruptedExports() {
+        let manager = FileManager.default
+        let paths = (try? manager.contentsOfDirectory(at: videoDirectory, includingPropertiesForKeys: nil)) ?? []
+        for url in paths where url.pathExtension == "mp4" && UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil {
+            try? manager.removeItem(at: url)
+        }
+    }
+
+    // Bound the walk and reject unrelated containers or appended bytes before handing off to AVFoundation.
+    @concurrent static func validateMP4(_ url: URL) async throws {
+        guard url.isFileURL, let bytes = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              (12...30 * 1_048_576).contains(bytes) else { throw ClientError.oversized }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        let header = try handle.read(upToCount: 12) ?? Data()
-        guard header.count >= 8, header[4..<8].elementsEqual("ftyp".utf8) else { throw ClientError.unsupportedMedia }
+        var offset = 0
+        var sawMovie = false
+        var sawData = false
+        for _ in 0..<512 {
+            try Task.checkCancellation()
+            guard bytes - offset >= 8 else { break }
+            try handle.seek(toOffset: UInt64(offset))
+            let header = try handle.read(upToCount: 16) ?? Data()
+            guard header.count >= 8 else { throw ClientError.unsupportedMedia }
+            let name = String(decoding: header[4..<8], as: UTF8.self)
+            var size = header.prefix(4).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            if size == 1 {
+                guard header.count == 16 else { throw ClientError.unsupportedMedia }
+                size = header[8..<16].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+                guard size >= 16 else { throw ClientError.unsupportedMedia }
+            } else if size == 0 && name == "mdat" { size = UInt64(bytes - offset) }
+            guard size >= 8, size <= UInt64(bytes - offset), (offset == 0) == (name == "ftyp") else {
+                throw ClientError.unsupportedMedia
+            }
+            switch name {
+            case "ftyp": guard size >= 16 else { throw ClientError.unsupportedMedia }
+            case "moov": guard !sawMovie else { throw ClientError.unsupportedMedia }; sawMovie = true
+            case "mdat": sawData = true
+            case "free", "skip", "wide", "moof", "mfra", "sidx", "styp", "pdin": break
+            default: throw ClientError.unsupportedMedia
+            }
+            offset += Int(size)
+        }
+        guard offset == bytes, sawMovie, sawData else { throw ClientError.unsupportedMedia }
+    }
+
+    @MainActor static func video(_ url: URL, story: Bool = true) async throws -> URL {
+        try await validateMP4(url)
         let original = AVURLAsset(url: url, options: [
             AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
         ])
         let duration = try await original.load(.duration)
-        guard duration.seconds.isFinite, (0.01...65).contains(duration.seconds),
+        guard duration.seconds.isFinite, (0.01...(story ? 65 : 180)).contains(duration.seconds),
               let sourceVideo = try await original.loadTracks(withMediaType: .video).first else {
             throw ClientError.unsupportedMedia
         }
         let dimensions = try await sourceVideo.load(.naturalSize)
-        guard abs(dimensions.width) <= 4096, abs(dimensions.height) <= 4096 else {
+        let formats = try await sourceVideo.load(.formatDescriptions)
+        let frameRate = try await sourceVideo.load(.nominalFrameRate)
+        guard frameRate.isFinite, (0...120).contains(frameRate), (1...4096).contains(dimensions.width), (1...4096).contains(dimensions.height),
+              dimensions.width * dimensions.height <= 9_000_000,
+              !formats.isEmpty, formats.allSatisfy({
+                  let pixels = CMVideoFormatDescriptionGetDimensions($0)
+                  return (1...4096).contains(pixels.width) && (1...4096).contains(pixels.height) &&
+                      Int64(pixels.width) * Int64(pixels.height) <= 9_000_000 &&
+                      [kCMVideoCodecType_H264, kCMVideoCodecType_HEVC].contains(CMFormatDescriptionGetMediaSubType($0))
+              }) else {
             throw ClientError.unsupportedMedia
         }
         let composition = AVMutableComposition()
@@ -253,30 +369,49 @@ enum MediaSafety {
             throw ClientError.unsupportedMedia
         }
         let range = try await sourceVideo.load(.timeRange)
-        try video.insertTimeRange(range, of: sourceVideo, at: range.start)
-        video.preferredTransform = try await sourceVideo.load(.preferredTransform)
+        let transform = try await sourceVideo.load(.preferredTransform)
+        guard range.duration.seconds > 0, range.duration.seconds <= duration.seconds + 0.1,
+              [transform.a, transform.b, transform.c, transform.d].allSatisfy({ abs($0) <= 1.01 }),
+              abs(transform.tx) <= 4096, abs(transform.ty) <= 4096,
+              abs(transform.a * transform.d - transform.b * transform.c) > 0.98 else { throw ClientError.unsupportedMedia }
+        try video.insertTimeRange(range, of: sourceVideo, at: .zero)
+        video.preferredTransform = transform
         if let sourceAudio = try await original.loadTracks(withMediaType: .audio).first,
            let audio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-            let audioRange = try await sourceAudio.load(.timeRange)
-            try audio.insertTimeRange(audioRange, of: sourceAudio, at: audioRange.start)
+            let audioFormats = try await sourceAudio.load(.formatDescriptions)
+            guard !audioFormats.isEmpty, audioFormats.allSatisfy({
+                CMFormatDescriptionGetMediaSubType($0) == kAudioFormatMPEG4AAC
+            }) else { throw ClientError.unsupportedMedia }
+            let audioRange = CMTimeRangeGetIntersection(try await sourceAudio.load(.timeRange), otherRange: range)
+            if audioRange.duration.seconds > 0 {
+                try audio.insertTimeRange(audioRange, of: sourceAudio, at: audioRange.start - range.start)
+            }
         }
         guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPreset1280x720) else {
             throw ClientError.unsupportedMedia
         }
         export.metadata = []
         export.fileLengthLimit = 30 * 1_048_576
-        let target = FileManager.default.temporaryDirectory.appending(path: "arivelna-story-\(UUID()).mp4")
+        let folder = try LocalVault.protectedDirectory(videoDirectory)
+        let target = folder.appending(path: "\(UUID()).mp4")
         do {
             try await export.export(to: target, as: .mp4)
             try Task.checkCancellation()
+            try await validateMP4(target)
             let output = AVURLAsset(url: target, options: [
                 AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
             ])
             let tracks = try await output.load(.tracks)
-            guard tracks.filter({ $0.mediaType == .video }).count == 1,
+            guard try await output.load(.isPlayable),
+                  let size = try target.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0, size <= 30 * 1_048_576,
+                  tracks.filter({ $0.mediaType == .video }).count == 1,
                   tracks.filter({ $0.mediaType == .audio }).count <= 1,
                   tracks.allSatisfy({ $0.mediaType == .video || $0.mediaType == .audio }),
                   try await output.load(.metadata).isEmpty else { throw ClientError.unsupportedMedia }
+            for track in tracks {
+                guard try await track.load(.metadata).isEmpty else { throw ClientError.unsupportedMedia }
+            }
+            try Task.checkCancellation()
             try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: target.path)
             return target
         } catch {
