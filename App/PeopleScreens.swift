@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContactsScreen: View {
     let account: TelegramAccount
+    var onChoose: ((ChatSummary) -> Void)? = nil
     @State private var search = ""
     @State private var mutualOnly = false
     @State private var loading = true
@@ -62,9 +63,10 @@ struct ContactsScreen: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("Контакты")
+        .navigationTitle(onChoose == nil ? "Контакты" : "Новое сообщение")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, prompt: "Имя или @username")
+        .autocorrectionDisabled().textInputAutocapitalization(.never)
         .navigationDestination(item: $openedChat) { ChatScreen(account: account, initialChat: $0) }
         .task { await load(refresh: false) }
         .refreshable { await load(refresh: true) }
@@ -82,7 +84,11 @@ struct ContactsScreen: View {
         openingUserID = user.id
         Task {
             defer { openingUserID = nil }
-            do { openedChat = try await account.privateChat(with: user.id) }
+            do {
+                let chat = try await account.privateChat(with: user.id)
+                if let onChoose { onChoose(chat) }
+                else { openedChat = chat }
+            }
             catch { self.error = error.localizedDescription }
         }
     }
@@ -93,6 +99,7 @@ struct MyProfileScreen: View {
     @State private var saved: ChatSummary?
     @State private var session: ActiveSession?
     @State private var checkingSession = false
+    @State private var editingProfile = false
     @State private var error: String?
 
     var body: some View {
@@ -159,6 +166,18 @@ struct MyProfileScreen: View {
             }
         }
         .navigationTitle("Мой профиль")
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button("Изменить") { editingProfile = true }
+                    .disabled(!account.profileLoaded || account.me == nil)
+            }
+        }
+        .sheet(isPresented: $editingProfile) {
+            if let user = account.me {
+                EditProfileScreen(account: account, original: ProfileForm(user: user, bio: account.bio))
+                    .presentationDetents([.large])
+            }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .telegramNavigation(account: account)
         .navigationDestination(item: $saved) { ChatScreen(account: account, initialChat: $0) }

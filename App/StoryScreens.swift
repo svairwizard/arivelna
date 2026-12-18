@@ -7,6 +7,7 @@ struct StoryViewer: View {
     let account: TelegramAccount
     let source: ActiveStories
     @State private var index = 0
+    @State private var sound = VideoSound()
     @State private var expanded: ActiveStories?
     @State private var loading = false
     @State private var error: String?
@@ -19,7 +20,7 @@ struct StoryViewer: View {
         Group {
             if page.stories.indices.contains(index) {
                 let key = page.stories[index]
-                MediaViewer(account: account, source: .story(key))
+                MediaViewer(account: account, source: .story(key), sound: sound)
                     .id(key)
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         if page.stories.count > 1 || hasNext {
@@ -82,12 +83,58 @@ enum MediaSource: Identifiable {
     }
 }
 
+@Observable @MainActor
+final class VideoSound {
+    // The audio session belongs to the app. A disappearing story must not stop its successor.
+    private static weak var owner: AVPlayer?
+    private static let queue = DispatchQueue(label: "local.arivelna.video-audio", qos: .userInitiated)
+    private(set) var muted = false
+    private(set) var unavailable = false
+
+    func configure(_ player: AVPlayer, muted: Bool) async {
+        self.muted = muted
+        unavailable = false
+        player.isMuted = true
+        guard !muted else { return }
+        Self.owner = player
+        // Keep activation and cleanup ordered, even during rapid swipes.
+        let activated = await withCheckedContinuation { continuation in
+            Self.queue.async {
+                let session = AVAudioSession.sharedInstance()
+                do {
+                    if session.category != .playback || session.mode != .moviePlayback {
+                        try session.setCategory(.playback, mode: .moviePlayback)
+                    }
+                    try session.setActive(true)
+                    continuation.resume(returning: true)
+                } catch {
+                    continuation.resume(returning: false)
+                }
+            }
+        }
+        guard Self.owner === player, !self.muted, !Task.isCancelled else { return }
+        unavailable = !activated
+        player.volume = 1
+        player.isMuted = !activated
+    }
+
+    func release(_ player: AVPlayer) {
+        guard Self.owner === player else { return }
+        Self.owner = nil
+        Self.queue.async {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+}
+
 struct MediaViewer: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     let account: TelegramAccount
     let source: MediaSource
     var pushed = false
+    @State var sound = VideoSound()
+    @State private var hasAudio = false
     @State private var caption = ""
     @State private var image: UIImage?
     @State private var player: AVPlayer?
@@ -146,7 +193,32 @@ struct MediaViewer: View {
         .padding(.vertical, 8)
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
+        .toolbar {
+            if let player {
+                ToolbarItem(placement: .topBarTrailing) {
+                    if hasAudio {
+                        let silent = sound.muted || sound.unavailable
+                        Button(silent ? "Включить звук" : "Выключить звук",
+                               systemImage: silent ? "speaker.slash" : "speaker.wave.2") {
+                            Task {
+                                guard self.player === player, visible else { return }
+                                await sound.configure(player, muted: !silent)
+                            }
+                        }
+                    } else {
+                        Image(systemName: "speaker.slash").foregroundStyle(.secondary)
+                            .accessibilityLabel("В видео нет звуковой дорожки")
+                    }
+                }
+            }
+            ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if player != nil && hasAudio && sound.unavailable {
+                Text("Звук недоступен. Нажмите на динамик, чтобы повторить.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
         .task {
             visible = true
             error = nil
@@ -164,8 +236,12 @@ struct MediaViewer: View {
 
     private func stop() {
         visible = false
-        player?.pause()
-        player?.replaceCurrentItem(with: nil)
+        if let player {
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            sound.release(player)
+        }
+        hasAudio = false
         player = nil
         image = nil
         if let playbackFile { try? FileManager.default.removeItem(at: playbackFile) }
@@ -197,7 +273,7 @@ struct MediaViewer: View {
                 guard valid, visible else { return }
                 image = UIImage(cgImage: bitmap)
             case .video:
-                let playback = try await MediaSafety.video(file, story: media.isStory)
+                let (playback, audioPresent) = try await MediaSafety.video(file, story: media.isStory)
                 guard !Task.isCancelled, valid, visible, phase == .active else {
                     try? FileManager.default.removeItem(at: playback)
                     if !Task.isCancelled && visible { dismiss() }
@@ -206,7 +282,10 @@ struct MediaViewer: View {
                 playbackFile = playback
                 let video = AVPlayer(url: playback)
                 video.allowsExternalPlayback = false
+                hasAudio = audioPresent
                 player = video
+                if audioPresent { await sound.configure(video, muted: sound.muted) }
+                guard player === video, visible, valid, !Task.isCancelled, phase == .active else { return }
                 video.play()
             }
         } catch is CancellationError {
@@ -311,7 +390,7 @@ enum MediaSafety {
     static func removeInterruptedExports() {
         let manager = FileManager.default
         let paths = (try? manager.contentsOfDirectory(at: videoDirectory, includingPropertiesForKeys: nil)) ?? []
-        for url in paths where url.pathExtension == "mp4" && UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil {
+        for url in paths where ["mp4", "jpg"].contains(url.pathExtension) && UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil {
             try? manager.removeItem(at: url)
         }
     }
@@ -353,7 +432,7 @@ enum MediaSafety {
         guard offset == bytes, sawMovie, sawData else { throw ClientError.unsupportedMedia }
     }
 
-    @MainActor static func video(_ url: URL, story: Bool = true) async throws -> URL {
+    @MainActor static func video(_ url: URL, story: Bool = true) async throws -> (url: URL, hasAudio: Bool) {
         try await validateMP4(url)
         let original = AVURLAsset(url: url, options: [
             AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
@@ -388,16 +467,18 @@ enum MediaSafety {
               abs(transform.a * transform.d - transform.b * transform.c) > 0.98 else { throw ClientError.unsupportedMedia }
         try video.insertTimeRange(range, of: sourceVideo, at: .zero)
         video.preferredTransform = transform
-        if let sourceAudio = try await original.loadTracks(withMediaType: .audio).first,
-           let audio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+        let sourceAudio = try await original.loadTracks(withMediaType: .audio).first
+        if let sourceAudio {
             let audioFormats = try await sourceAudio.load(.formatDescriptions)
             guard !audioFormats.isEmpty, audioFormats.allSatisfy({
                 CMFormatDescriptionGetMediaSubType($0) == kAudioFormatMPEG4AAC
             }) else { throw ClientError.unsupportedMedia }
             let audioRange = CMTimeRangeGetIntersection(try await sourceAudio.load(.timeRange), otherRange: range)
-            if audioRange.duration.seconds > 0 {
-                try audio.insertTimeRange(audioRange, of: sourceAudio, at: audioRange.start - range.start)
-            }
+            guard audioRange.duration.seconds > 0,
+                  let audio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+            else { throw ClientError.unsupportedMedia }
+            try audio.insertTimeRange(audioRange, of: sourceAudio, at: audioRange.start - range.start)
+            audio.preferredVolume = 1
         }
         guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPreset1280x720) else {
             throw ClientError.unsupportedMedia
@@ -417,7 +498,7 @@ enum MediaSafety {
             guard try await output.load(.isPlayable),
                   let size = try target.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0, size <= 30 * 1_048_576,
                   tracks.filter({ $0.mediaType == .video }).count == 1,
-                  tracks.filter({ $0.mediaType == .audio }).count <= 1,
+                  tracks.filter({ $0.mediaType == .audio }).count == (sourceAudio == nil ? 0 : 1),
                   tracks.allSatisfy({ $0.mediaType == .video || $0.mediaType == .audio }),
                   try await output.load(.metadata).isEmpty else { throw ClientError.unsupportedMedia }
             for track in tracks {
@@ -425,7 +506,7 @@ enum MediaSafety {
             }
             try Task.checkCancellation()
             try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: target.path)
-            return target
+            return (target, sourceAudio != nil)
         } catch {
             try? FileManager.default.removeItem(at: target)
             throw error

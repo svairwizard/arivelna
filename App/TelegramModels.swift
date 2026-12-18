@@ -3,6 +3,9 @@ import Foundation
 struct TelegramUser: Identifiable, Equatable {
     let id: Int64
     let name: String
+    let firstName: String
+    let lastName: String
+    let editableUsername: String
     let avatar: AvatarPhoto?
     let usernames: [String]
     var username: String? { usernames.first }
@@ -17,6 +20,9 @@ struct TelegramUser: Identifiable, Equatable {
     init(_ raw: TDObject) {
         id = raw.int("id")
         avatar = AvatarPhoto(raw.object("profile_photo"))
+        firstName = TextSafety.clean(raw.string("first_name"))
+        lastName = TextSafety.clean(raw.string("last_name"))
+        editableUsername = TextSafety.clean(raw.object("usernames").string("editable_username"))
         let names = [raw.string("first_name"), raw.string("last_name")].filter { !$0.isEmpty }
         let handles = (raw.object("usernames")["active_usernames"] as? [String] ?? []).map(TextSafety.clean)
         usernames = handles
@@ -124,6 +130,17 @@ struct ChatSummary: Identifiable, Hashable, Codable {
     var unread: Int64 = 0
     var markedUnread = false
     var preview = ""
+    var lastDate: Int64?
+    var mutedUntil: Int64?
+    var isMuted: Bool { (mutedUntil ?? 0) > Int64(Date.now.timeIntervalSince1970) }
+    var isGroup: Bool { type == "chatTypeBasicGroup" || type == "chatTypeSupergroup" }
+    var isListed: Bool { order != 0 || inArchive }
+
+    mutating func updateMute(_ settings: TDObject) {
+        let duration = settings.int("mute_for")
+        mutedUntil = duration > 0 ? Int64(Date.now.timeIntervalSince1970) + min(duration, Int64(Int32.max)) : nil
+    }
+
     var replyKeyboardMessageID: Int64?
 
     init(_ raw: TDObject) {
@@ -146,7 +163,11 @@ struct ChatSummary: Identifiable, Hashable, Codable {
         let keyboardID = raw.int("reply_markup_message_id")
         replyKeyboardMessageID = keyboardID > 0 ? keyboardID : nil
         let message = raw.object("last_message")
-        if !message.isEmpty { preview = ChatMessage(message, chat: self).preview }
+        updateMute(raw.object("notification_settings"))
+        if !message.isEmpty {
+            preview = ChatMessage(message, chat: self).preview
+            lastDate = message.int("date")
+        }
     }
 
     var isSecret: Bool { type == "chatTypeSecret" }
@@ -254,6 +275,7 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     var formatted: AttributedString?
     var allowsLinks = false
     var attachment: DisplayMedia?
+    var voice: VoiceNote?
     var canReact: Bool { id > 0 && !ephemeral && !pending && !failed && chatID != 0 }
 
     private enum CodingKeys: String, CodingKey {
@@ -298,6 +320,7 @@ struct ChatMessage: Identifiable, Codable, Hashable {
         attachment = nil
         contentType = content.type
         ephemeral = ephemeral || content.bool("is_secret") || content.type == "messagePaidMedia"
+        voice = ephemeral ? nil : VoiceNote(content)
         self.formatted = ephemeral ? nil : SafeFormatting.render(formatted, text: text)
         allowsLinks = !ephemeral && formatted.string("text") == text && !text.isEmpty
         if !ephemeral, ["messagePhoto", "messageVideo"].contains(content.type) {
@@ -307,6 +330,7 @@ struct ChatMessage: Identifiable, Codable, Hashable {
 
     mutating func discardPresentationData() {
         botKeyboard = nil
+        voice = nil
         reactions = []
         formatted = nil
         attachment = nil

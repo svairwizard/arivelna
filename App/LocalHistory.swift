@@ -179,6 +179,10 @@ final class LocalHistory {
         if changed { scheduleSave() }
     }
 
+    func forgetMessages(chat: Int64, ids: Set<Int64>) throws {
+        try removeRecords { $0.message.chatID == chat && ids.contains($0.message.id) }
+    }
+
     func forgetChat(_ chat: Int64) {
         guard contents.records.values.contains(where: { $0.message.chatID == chat }) else { return }
         do { try clear(chat: chat) }

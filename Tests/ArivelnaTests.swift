@@ -482,9 +482,63 @@ final class ArivelnaTests: XCTestCase {
         XCTAssertThrowsError(try MediaSafety.stripJPEGMetadata(source.dropLast(3)))
     }
 
+    func testStoryAudioSessionAndMuteAcrossSwipes() async {
+        let sound = VideoSound()
+        let first = AVPlayer()
+        let next = AVPlayer()
+        defer { sound.release(first); sound.release(next) }
+        await sound.configure(first, muted: false)
+        XCTAssertEqual(AVAudioSession.sharedInstance().category, .playback)
+        XCTAssertEqual(AVAudioSession.sharedInstance().mode, .moviePlayback)
+        XCTAssertFalse(sound.unavailable)
+        XCTAssertFalse(first.isMuted)
+        XCTAssertEqual(first.volume, 1)
+        await sound.configure(first, muted: true)
+        XCTAssertTrue(first.isMuted)
+        await sound.configure(next, muted: sound.muted)
+        XCTAssertTrue(next.isMuted)
+        await sound.configure(next, muted: false)
+        sound.release(first)
+        XCTAssertFalse(next.isMuted)
+        XCTAssertFalse(sound.unavailable)
+    }
+
+    func testCleanedStoryContainsAudibleSamples() async throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "rotated-story", withExtension: "mp4"))
+        let (url, hasAudio) = try await MediaSafety.video(fixture)
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertTrue(hasAudio)
+        let asset = AVURLAsset(url: url)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        let track = try XCTUnwrap(tracks.first)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false
+        ])
+        let samples = reader.outputProvider(for: output)
+        try reader.start()
+        var audible = 0
+        while let sample = try await samples.next() {
+            audible += try sample.withUnsafeSampleBuffer { buffer in
+                let block = try XCTUnwrap(buffer.dataBuffer)
+                let length = CMBlockBufferGetDataLength(block)
+                guard length >= 2 else { return 0 }
+                var values = [Int16](repeating: 0, count: length / 2)
+                let result = values.withUnsafeMutableBytes { bytes in
+                    CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: bytes.count, destination: bytes.baseAddress!)
+                }
+                XCTAssertEqual(result, kCMBlockBufferNoErr)
+                return values.reduce(0) { $0 + (abs(Int($1)) > 512 ? 1 : 0) }
+            }
+        }
+        XCTAssertGreaterThan(audible, 10_000)
+    }
+
     func testRotatedVideoStoryKeepsPortraitAudioAndChangingFrames() async throws {
         let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "rotated-story", withExtension: "mp4"))
-        let path = try await MediaSafety.video(fixture)
+        let (path, hasAudio) = try await MediaSafety.video(fixture)
+        XCTAssertTrue(hasAudio)
         defer { try? FileManager.default.removeItem(at: path) }
         let output = AVURLAsset(url: path)
         let tracks = try await output.load(.tracks)
@@ -514,7 +568,8 @@ final class ArivelnaTests: XCTestCase {
         let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "story-metadata", withExtension: "mp4"))
         let tag = Data("ArivelnaPrivateTag".utf8)
         XCTAssertNotNil(try Data(contentsOf: fixture).range(of: tag))
-        let result = try await MediaSafety.video(fixture)
+        let (result, hasAudio) = try await MediaSafety.video(fixture)
+        XCTAssertFalse(hasAudio)
         defer { try? FileManager.default.removeItem(at: result) }
         XCTAssertNil(try Data(contentsOf: result).range(of: tag))
         let asset = AVURLAsset(url: result)

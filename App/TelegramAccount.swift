@@ -32,6 +32,12 @@ final class TelegramAccount: Identifiable {
     let id: UUID
     let history: LocalHistory
     let drafts: LocalDrafts
+    private(set) var preferences = ChatPreferences()
+    private let preferencesFile: URL
+    private var preferencesUnreadable = false
+    private(set) var trial: SpeechTrial?
+    private(set) var bioLimit = 70
+    private(set) var profileLoaded = false
     private(set) var settings: AccountSettings
     private(set) var authorization = "starting"
     private(set) var authorizationDetail = ""
@@ -110,6 +116,19 @@ final class TelegramAccount: Identifiable {
         tdFiles = try LocalVault.protectedDirectory(directory.appending(path: "media"))
         history = try LocalHistory(directory: archiveDirectory, key: key, retention: configuration.archiveSettings.retention)
         drafts = LocalDrafts(file: directory.appending(path: "drafts.sealed"), key: key)
+        preferencesFile = directory.appending(path: "chats.sealed")
+        if FileManager.default.fileExists(atPath: preferencesFile.path) {
+            do {
+                preferences = try LocalVault.openSealed(ChatPreferences.self, in: preferencesFile, key: key)
+            } catch {
+                preferencesUnreadable = true
+                preferences.preload = false
+                preferences.globalSearch = false
+                preferences.previews = false
+                preferences.avatars = false
+                self.error = "Не удалось открыть настройки чатов. Их файл сохранён без изменений."
+            }
+        }
     }
 
     var sessionEnded: Bool { settings.sessionEnded == true }
@@ -242,6 +261,9 @@ final class TelegramAccount: Identifiable {
         myUserID = user.int("id")
         rememberUser(user)
         bio = try await profileBio(for: myUserID)
+        profileLoaded = true
+        if let result = try? await request(td("getOption", ["name": "bio_length_max"])),
+           (1...4096).contains(result.int("value")) { bioLimit = Int(result.int("value")) }
     }
 
     func profileBio(for userID: Int64) async throws -> String {
@@ -402,6 +424,7 @@ final class TelegramAccount: Identifiable {
     }
 
     func searchChats(_ term: String, globally: Bool) async throws -> [ChatSummary] {
+        guard !globally || preferences.globalSearch else { return [] }
         guard !term.isEmpty else { return [] }
         let query = globally ? td("searchPublicChats", ["query": term]) : td("searchChats", ["query": term, "limit": 50])
         let result = try await request(query)
@@ -456,7 +479,7 @@ final class TelegramAccount: Identifiable {
     }
 
     func preload(_ ids: [Int64]) async {
-        guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+        guard preferences.preload, !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
         for id in ids.prefix(RecentPages.limit) {
             guard !Task.isCancelled, isReady, isConnectedForUI, currentChatID == nil else { return }
             guard let chat = chats[id], !chat.isSecret, !chat.protectedContent, chat.autoDelete == 0,
@@ -696,6 +719,7 @@ final class TelegramAccount: Identifiable {
     }
 
     func avatar(_ photo: AvatarPhoto) async -> CGImage? {
+        guard preferences.avatars else { return nil }
         let id = photo.fileID
         let key = NSNumber(value: id)
         while !Task.isCancelled, isConnectedForUI, isReady, let session = client {
@@ -1101,6 +1125,10 @@ final class TelegramAccount: Identifiable {
             let group = object.object("supergroup")
             let handles = group.object("usernames")["active_usernames"] as? [String]
             groupHandles[group.int("id")] = handles?.first.map(TextSafety.clean)
+        case "updateChatNotificationSettings":
+            chats[chat]?.updateMute(object.object("notification_settings"))
+        case "updateSpeechRecognitionTrial":
+            trial = SpeechTrial(object)
         case "updateChatTitle":
             chats[chat]?.title = TextSafety.clean(object.string("title"))
         case "updateChatPosition":
@@ -1131,6 +1159,7 @@ final class TelegramAccount: Identifiable {
                         messages[index].ephemeral = true
                         messages[index].attachment = nil
                         messages[index].formatted = nil
+                        messages[index].voice = nil
                     }
                 }
             }
@@ -1141,6 +1170,7 @@ final class TelegramAccount: Identifiable {
             summary.archivedOrder = 0
             for position in object.objects("positions") { summary.setPosition(position) }
             let value = object.object("last_message")
+            summary.lastDate = value.isEmpty ? nil : value.int("date")
             summary.preview = value.isEmpty ? "" : ChatMessage(value, chat: summary).preview
             chats[chat] = summary
         case "updateNewMessage", "updateMessageSendSucceeded", "updateMessageSendFailed":
@@ -1196,7 +1226,7 @@ final class TelegramAccount: Identifiable {
             rememberUser(object.object("user"))
         case "updateUserFullInfo":
             if object.int("user_id") == myUserID {
-                bio = object.object("user_full_info").object("bio").string("text")
+                bio = object.object("user_full_info").object("bio").plainText
             }
         case "updateOption":
             if object.string("name") == "my_id" {
@@ -1280,5 +1310,194 @@ final class TelegramAccount: Identifiable {
             case .invalidUsername: "Введите имя Telegram, например @username."
             }
         }
+    }
+}
+
+
+extension TelegramAccount {
+    func changePreferences(_ change: (inout ChatPreferences) -> Void) throws {
+        guard !preferencesUnreadable else { throw VaultError.storage }
+        var copy = preferences
+        change(&copy)
+        guard copy != preferences else { return }
+        try LocalVault.saveSealed(copy, in: preferencesFile, key: key)
+        if (!copy.avatars && preferences.avatars) || (!copy.preload && preferences.preload) { clearTransientCaches() }
+        preferences = copy
+    }
+
+    func restorePins() async {
+        for id in preferences.pins where chats[id] == nil {
+            guard isReady, !Task.isCancelled else { break }
+            _ = try? await chatDetails(id)
+        }
+    }
+
+    func moveChat(_ chat: ChatSummary) async throws {
+        guard let live = chats[chat.id], live.isListed, live.inArchive == chat.inArchive else { throw ActionIssue.stale }
+        let type = chat.inArchive ? "chatListMain" : "chatListArchive"
+        let lists = try await request(td("getChatListsToAddChat", ["chat_id": chat.id]))
+        guard lists.objects("chat_lists").contains(where: { $0.type == type }) else { throw ActionIssue.forbidden }
+        _ = try await request(td("addChatToList", ["chat_id": chat.id, "chat_list": td(type)]))
+        chats[chat.id]?.listedInArchive = !chat.inArchive
+    }
+
+    func muteChat(_ chat: ChatSummary, muted: Bool) async throws {
+        let fresh = try await request(td("getChat", ["chat_id": chat.id]))
+        guard fresh.int("id") == chat.id else { throw ActionIssue.stale }
+        var options = fresh.object("notification_settings")
+        guard options.type == "chatNotificationSettings" else { throw ClientError.invalidResponse }
+        options["use_default_mute_for"] = false
+        options["mute_for"] = muted ? Int32.max : 0
+        _ = try await request(td("setChatNotificationSettings", ["chat_id": chat.id, "notification_settings": options]))
+        chats[chat.id]?.updateMute(options)
+    }
+
+    func planRemoval(_ target: Removal.Target, chat: ChatSummary) async throws -> Removal {
+        guard let live = chats[chat.id], !live.isSecret, live.type == chat.type else { throw ActionIssue.stale }
+        var rights = [TDObject]()
+        switch target {
+        case .messages(let ids):
+            guard currentChatID == live.id, (1...100).contains(ids.count) else { throw ActionIssue.stale }
+            let available = Set(messages.filter { $0.chatID == live.id && !$0.pending }.map(\.id))
+            for id in ids {
+                guard available.contains(id), currentChatID == live.id else { throw ActionIssue.missingMessage }
+                rights.append(try await request(td("getMessageProperties", ["chat_id": live.id, "message_id": id])))
+            }
+        case .chat, .clear, .leave:
+            let raw = try await request(td("getChat", ["chat_id": live.id]))
+            guard raw.int("id") == live.id, ChatSummary(raw).type == live.type else { throw ActionIssue.stale }
+            rights = [raw]
+        }
+        try Task.checkCancellation()
+        return try Removal(chat: live, target: target, rights: rights)
+    }
+
+    func performRemoval(_ plan: Removal, revoke: Bool) async throws {
+        let id = plan.chatID
+        guard let chat = chats[id] else { throw ActionIssue.stale }
+        _ = try plan.request(revoke: revoke)
+        let fresh = try await planRemoval(plan.target, chat: chat)
+        guard fresh.title == plan.title else { throw ActionIssue.stale }
+        let result = try await request(fresh.request(revoke: revoke))
+        guard result.type == "ok" else { throw ClientError.invalidResponse }
+        invalidatePage(id)
+        if currentChatID == id { historyRequest = nil }
+        do {
+            switch plan.target {
+            case .messages(let ids):
+                let deleted = Set(ids)
+                if currentChatID == id { messages.removeAll { deleted.contains($0.id) } }
+                try history.forgetMessages(chat: id, ids: deleted)
+            case .chat, .clear, .leave:
+                if currentChatID == id {
+                    messages = []
+                    hasOlder = false
+                    awayFromLatest = false
+                }
+                if plan.target != .clear {
+                    chats[id]?.order = 0
+                    chats[id]?.archivedOrder = 0
+                    chats[id]?.listedInArchive = false
+                }
+                if plan.target != .leave {
+                    chats[id]?.preview = ""
+                    chats[id]?.lastDate = nil
+                    chats[id]?.unread = 0
+                    drafts.set("", for: id)
+                    drafts.flush()
+                    try history.clear(chat: id)
+                }
+                if plan.target != .clear { try changePreferences { $0.pin(id, enabled: false) } }
+                if drafts.hasStorageError { throw ActionIssue.localCleanup }
+            }
+        } catch { throw ActionIssue.localCleanup }
+    }
+
+    func transcribe(_ message: ChatMessage) async throws {
+        guard let note = message.voice, !note.pending, note.transcript == nil, !message.ephemeral,
+              !message.pending, !message.failed, currentChatID == message.chatID,
+              let chat = chats[message.chatID], !chat.isSecret, !chat.protectedContent, chat.autoDelete == 0
+        else { throw ActionIssue.forbidden }
+        let fields: TDObject = ["chat_id": message.chatID, "message_id": message.id]
+        let properties = try await request(td("getMessageProperties", fields))
+        guard properties.bool("can_recognize_speech"),
+              !properties.bool("has_protected_content_by_other_user"),
+              !properties.bool("has_protected_content_by_current_user") else { throw ActionIssue.speechUnavailable }
+        try Task.checkCancellation()
+        guard currentChatID == chat.id, chats[chat.id]?.autoDelete == 0, chats[chat.id]?.protectedContent == false,
+              messages.contains(where: { $0.id == message.id && $0.voice == note && !$0.ephemeral }) else { throw ActionIssue.stale }
+        _ = try await request(td("recognizeSpeech", fields))
+        // TDLib sends updateMessageContent asynchronously. Also cover an already cached result.
+        if currentChatID == chat.id, let raw = try? await request(td("getMessage", fields)),
+           raw.int("chat_id") == chat.id, raw.int("id") == message.id, currentChatID == chat.id,
+           let index = messages.firstIndex(where: { $0.id == message.id && $0.voice == note && !$0.ephemeral }),
+           let latest = ChatMessage(raw, chat: chats[chat.id]).voice, latest.fileID == note.fileID {
+            messages[index].voice = latest
+        }
+    }
+
+    func editText(_ original: ChatMessage, to input: String) async throws {
+        let text = TextSafety.clean(input).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, original.canOfferEdit, original.chatID == currentChatID else { throw ActionIssue.noEdit }
+        let properties = try await request(td("getMessageProperties", [
+            "chat_id": original.chatID, "message_id": original.id
+        ]))
+        guard properties.bool("can_be_edited") else { throw ActionIssue.noEdit }
+        guard currentChatID == original.chatID,
+              messages.contains(where: { $0.id == original.id && $0.text == original.text && $0.edit == original.edit && $0.canOfferEdit })
+        else { throw ActionIssue.missingMessage }
+        let response = try await request(td("editMessageText", [
+            "chat_id": original.chatID, "message_id": original.id,
+            "input_message_content": td("inputMessageText", [
+                "text": TDObject.formattedText(text), "link_preview_options": td("linkPreviewOptions", ["is_disabled": true])
+            ])
+        ]))
+        guard response.type == "message", response.int("chat_id") == original.chatID,
+              response.int("id") == original.id else { throw ClientError.invalidResponse }
+        invalidatePage(original.chatID)
+        if original.chatID == currentChatID, messages.contains(where: { $0.id == original.id }) {
+            merge([ChatMessage(response, chat: chats[original.chatID])])
+        }
+        returnOfflineIfNeeded()
+    }
+
+    func setAvatar(_ avatar: PreparedAvatar) async throws {
+        guard isReady, myUserID != 0, avatar.jpeg.count <= 4 * 1_048_576 else { throw ClientError.unavailable }
+        let folder = try LocalVault.protectedDirectory(MediaSafety.videoDirectory)
+        let file = folder.appending(path: "\(UUID()).jpg")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try avatar.jpeg.write(to: file, options: [.atomic, .completeFileProtection])
+        let result = try await request(avatar.uploadRequest(file: file), seconds: 90)
+        guard result.type == "ok" else { throw ClientError.invalidResponse }
+        clearAvatars()
+        try? await refreshProfile()
+    }
+
+    func saveProfile(_ form: ProfileForm, original: ProfileForm) async throws {
+        guard let user = me, profileLoaded, ProfileForm(user: user, bio: bio) == original else { throw ActionIssue.stale }
+        let changes = try form.changes(from: original, limit: bioLimit)
+        var saved = 0
+        do {
+            for change in changes {
+                try Task.checkCancellation()
+                guard myUserID == user.id else { throw ActionIssue.stale }
+                let result = try await request(change)
+                guard result.type == "ok" else { throw ClientError.invalidResponse }
+                saved += 1
+            }
+            try await refreshProfile()
+        } catch {
+            if saved > 0 {
+                try? await refreshProfile()
+                throw ActionIssue.incompleteProfile
+            }
+            throw error
+        }
+    }
+}
+
+extension ChatMessage {
+    var canOfferEdit: Bool {
+        outgoing && !pending && !failed && !ephemeral && id > 0 && contentType == "messageText" && botKeyboard == nil
     }
 }

@@ -219,7 +219,8 @@ final class ChatContentTests: XCTestCase {
 
     func testPlayerAdvancesOnSanitizedChatVideo() async throws {
         let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "rotated-story", withExtension: "mp4"))
-        let url = try await MediaSafety.video(fixture, story: false)
+        let (url, hasAudio) = try await MediaSafety.video(fixture, story: false)
+        XCTAssertTrue(hasAudio)
         let player = AVPlayer(url: url)
         player.isMuted = true
         player.allowsExternalPlayback = false

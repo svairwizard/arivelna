@@ -25,6 +25,8 @@ struct ArivelnaApp: App {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
+            .tint(Color.accentColor)
+            .preferredColorScheme(hub.selected?.preferences.theme.scheme)
             .privacySensitive()
             .environment(\.openURL, OpenURLAction { _ in .discarded })
             .overlay {
@@ -34,7 +36,6 @@ struct ArivelnaApp: App {
                         .ignoresSafeArea()
                 }
             }
-            .transaction { $0.animation = nil }
             .onChange(of: phase, initial: true) { _, phase in
                 curtain.setVisible(phase != .active)
                 hub.setScene(active: phase == .active, background: phase == .background)
@@ -376,6 +377,11 @@ private struct SettingsScreen: View {
                 if let account {
                     if account.isReady {
                         Section {
+                            NavigationLink {
+                                ChatSettingsScreen(account: account)
+                            } label: {
+                                Label("Чаты и оформление", systemImage: "textformat.size")
+                            }
                             NavigationLink {
                                 TelegramPrivacyScreen(account: account, lockApp: hub.lock)
                             } label: {

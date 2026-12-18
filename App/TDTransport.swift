@@ -70,7 +70,17 @@ struct TelegramError: LocalizedError {
         case "API_ID_INVALID": return "Telegram отклонил API ID или API hash."
         case "SESSION_REVOKED", "SESSION_EXPIRED", "AUTH_KEY_UNREGISTERED", "AUTH_KEY_DUPLICATED":
             return "Сессия Telegram больше недействительна. Проверьте раздел «Устройства» в официальном Telegram."
-        case "USERNAME_NOT_OCCUPIED", "USERNAME_INVALID": return "Пользователь или канал с таким именем не найден."
+        case "USERNAME_OCCUPIED": return "Это имя пользователя уже занято."
+        case "USERNAME_PURCHASE_AVAILABLE": return "Это имя доступно только через покупку на Fragment."
+        case "USERNAME_INVALID": return "Проверьте имя пользователя. Допустимы латинские буквы, цифры и подчёркивания."
+        case "FIRSTNAME_INVALID", "LASTNAME_INVALID": return "Проверьте имя и фамилию."
+        case "ABOUT_TOO_LONG": return "Сократите текст «О себе»."
+        case "MESSAGE_EDIT_TIME_EXPIRED": return "Срок редактирования этого сообщения истёк."
+        case "MESSAGE_NOT_MODIFIED": return "Текст сообщения не изменился."
+        case "MESSAGE_DELETE_FORBIDDEN": return "Telegram не разрешает удалить это сообщение."
+        case "CHAT_ADMIN_REQUIRED": return "Для этого нужны права администратора."
+        case "USER_CREATOR": return "Перед выходом передайте права владельца другому участнику."
+        case "USERNAME_NOT_OCCUPIED": return "Пользователь или канал с таким именем не найден."
         default: return "Telegram не смог выполнить действие. Проверьте подключение и повторите попытку."
         }
     }
@@ -103,7 +113,7 @@ enum ActivityPolicy {
     // All clients, including direct ask/post callers, pass this boundary.
     static func allows(_ request: TDObject) -> Bool {
         switch request.type {
-        case "viewMessages", "openMessageContent", "sendMessageViewMetrics", "sendChatAction",
+        case "deleteChat", "recognizeSpeechInFile", "viewMessages", "openMessageContent", "sendMessageViewMetrics", "sendChatAction",
              "openStory", "closeStory", "openChat", "readChatList", "readBusinessMessage",
              "toggleChatIsMarkedAsUnread", "setDirectMessagesChatTopicIsMarkedAsUnread",
              "readNewsfeed", "sendNewsfeedEvent", "viewSponsoredChat", "viewVideoMessageAdvertisement",
