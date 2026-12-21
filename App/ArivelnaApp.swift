@@ -390,6 +390,9 @@ private struct SettingsScreen: View {
                         }
                     }
                     Section {
+                        NavigationLink {
+                            StorageScreen(account: account)
+                        } label: { Label("Память и данные", systemImage: "internaldrive") }
                         Picker("Сохранять", selection: Binding(get: { account.archiveSettings.scope }, set: { scope in
                             var archive = account.archiveSettings
                             archive.scope = scope
@@ -415,7 +418,7 @@ private struct SettingsScreen: View {
                     } header: {
                         Text("Локальная история")
                     } footer: {
-                        Text("Выбирайте чаты в меню чата → «Локальная история». Срок считается от даты сообщения и применяется к сохранённым копиям. Отключение архива останавливает сохранение новых копий.")
+                        Text("Копии хранятся на этом iPhone. Срок считается от даты сообщения. Секретные чаты, автоудаление и временные сообщения исключены. Отключение останавливает сохранение новых копий.")
                     }
                     Section("Аккаунт") {
                         Button {

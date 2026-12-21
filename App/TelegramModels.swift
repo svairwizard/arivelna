@@ -118,6 +118,7 @@ struct ChatSummary: Identifiable, Hashable, Codable {
     let id: Int64
     var title: String
     var avatar: AvatarPhoto?
+    let basicGroupID: Int64?
     let supergroupID: Int64?
     let type: String
     let peerID: Int64
@@ -150,6 +151,7 @@ struct ChatSummary: Identifiable, Hashable, Codable {
         type = kind.type
         peerID = kind.int("user_id")
         avatar = AvatarPhoto(raw.object("photo"))
+        basicGroupID = kind.type == "chatTypeBasicGroup" ? kind.int("basic_group_id") : nil
         supergroupID = kind.type == "chatTypeSupergroup" ? kind.int("supergroup_id") : nil
         isChannel = kind.bool("is_channel")
         protectedContent = raw.bool("has_protected_content")
@@ -274,6 +276,8 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     var reactions = [BasicReaction]()
     var formatted: AttributedString?
     var allowsLinks = false
+    var hiddenCommand = false
+    var thumbnail: MessageThumbnail?
     var attachment: DisplayMedia?
     var voice: VoiceNote?
     var canReact: Bool { id > 0 && !ephemeral && !pending && !failed && chatID != 0 }
@@ -318,17 +322,26 @@ struct ChatMessage: Identifiable, Codable, Hashable {
             text = content.bool("has_spoiler") ? "" : formatted.plainText
         }
         attachment = nil
+        thumbnail = nil
         contentType = content.type
         ephemeral = ephemeral || content.bool("is_secret") || content.type == "messagePaidMedia"
         voice = ephemeral ? nil : VoiceNote(content)
         self.formatted = ephemeral ? nil : SafeFormatting.render(formatted, text: text)
+        hiddenCommand = !ephemeral && !content.bool("has_spoiler") && formatted.objects("entities").contains {
+            let type = $0.object("type")
+            return type.type == "textEntityTypeTextUrl" && TelegramLink(type.string("url"))?.needsWarning == true
+        }
         allowsLinks = !ephemeral && formatted.string("text") == text && !text.isEmpty
         if !ephemeral, ["messagePhoto", "messageVideo"].contains(content.type) {
             attachment = DisplayMedia(content)
+            if let attachment { thumbnail = MessageThumbnail(content, media: attachment) }
         }
     }
 
     mutating func discardPresentationData() {
+        thumbnail = nil
+        allowsLinks = false
+        hiddenCommand = false
         botKeyboard = nil
         voice = nil
         reactions = []
@@ -352,6 +365,10 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     }
 
     var displayText: String { TextSafety.clean(text) }
+
+    var storable: Bool {
+        !ephemeral && !pending && !failed && id > 0 && !contentType.isEmpty
+    }
 
     var canArchive: Bool {
         !ephemeral && !pending && !failed && id > 0 && !displayText.isEmpty
@@ -410,6 +427,7 @@ struct DisplayMedia: Hashable {
     let byteLimit: Int64
     private let directory: MediaDirectory
     let spoiler: Bool
+    let identity: String
     var isStory: Bool { directory == .stories }
 
     init?(_ content: TDObject) {
@@ -448,12 +466,53 @@ struct DisplayMedia: Hashable {
         default:
             return nil
         }
+        identity = file.object("remote").string("unique_id")
         fileID = file.int("id")
         guard file.type == "file", fileID > 0, fileID <= Int32.max else { return nil }
     }
 
     func checkedFile(_ file: TDObject, database: URL, media: URL) throws -> URL {
         try directory.checkedFile(file, id: fileID, limit: byteLimit, database: database, media: media)
+    }
+}
+
+struct MessageThumbnail: Hashable {
+    static let limit: Int64 = 256 * 1024
+    let fileID: Int64
+    let aspect: Double
+    let duration: Int64?
+    let embedded: Data?
+    private let directory: MediaDirectory
+
+    init?(_ content: TDObject, media: DisplayMedia) {
+        guard !media.spoiler, !media.isStory, !content.bool("is_secret") else { return nil }
+        let video = media.kind == .video
+        let object = content.object(video ? "video" : "photo")
+        let small = object.object("minithumbnail")
+        let base64 = small.string("data")
+        let bytes = base64.utf8.count <= 16_384 ? Data(base64Encoded: base64) : nil
+        embedded = bytes?.starts(with: [0xff, 0xd8]) == true ? bytes : nil
+        directory = video ? .thumbnails : .photos
+        duration = video ? max(0, object.int("duration")) : nil
+        let sizes = video ? [object.object("thumbnail")] : object.objects("sizes")
+        let field = video ? "file" : "photo"
+        let best = sizes.filter { size in
+            let file = size.object(field)
+            let id = file.int("id")
+            let length = max(file.int("size"), file.int("expected_size"))
+            return (!video || size.object("format").type == "thumbnailFormatJpeg")
+                && (1...640).contains(size.int("width")) && (1...640).contains(size.int("height"))
+                && file.type == "file" && id > 0 && id <= Int32.max && id != media.fileID
+                && length >= 0 && length <= Self.limit
+        }.max { $0.int("width") < $1.int("width") }
+        guard best != nil || embedded != nil else { return nil }
+        fileID = best?.object(field).int("id") ?? 0
+        let size = best ?? small
+        aspect = min(1.9, max(0.78, Double(size.int("width")) / Double(max(1, size.int("height")))))
+    }
+
+    func checkedFile(_ file: TDObject, database: URL, media: URL) throws -> URL {
+        try directory.checkedFile(file, id: fileID, limit: Self.limit, database: database, media: media)
     }
 }
 
@@ -475,7 +534,7 @@ struct AvatarPhoto: Hashable, Codable {
 }
 
 private enum MediaDirectory: String {
-    case stories, photos, videos
+    case stories, photos, videos, thumbnails
     case avatars = "profile_photos"
 
     func checkedFile(_ file: TDObject, id fileID: Int64, limit byteLimit: Int64, database: URL, media: URL) throws -> URL {

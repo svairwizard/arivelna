@@ -27,6 +27,11 @@ struct ChatPreferences: Codable, Equatable {
     var compact = false
     var preload = true
     var avatars = true
+    private var inlineMedia: Bool?
+    var showThumbnails: Bool {
+        get { inlineMedia ?? true }
+        set { inlineMedia = newValue }
+    }
     var stories = true
     var globalSearch = true
     private(set) var pins = [Int64]()
@@ -293,6 +298,7 @@ struct ChatSettingsScreen: View {
             }
             Section {
                 Toggle("Глобальный поиск", isOn: setting(\.globalSearch))
+                Toggle("Превью фото и видео", isOn: setting(\.showThumbnails))
                 Toggle("Загружать аватарки", isOn: setting(\.avatars))
                 Toggle("Предзагрузка переписки", isOn: setting(\.preload))
                 Button(cleared ? "Кэш в памяти очищен" : "Очистить кэш в памяти") {
@@ -300,7 +306,7 @@ struct ChatSettingsScreen: View {
                     cleared = true
                 }
             } header: { Text("Данные") } footer: {
-                Text("Глобальный поиск отправляет запросы в Telegram. Предзагрузка запрашивает последние сообщения первых трёх чатов. Очистка освобождает кэш аватарок и страниц в памяти, сохраняя историю и черновики.")
+                Text("Глобальный поиск отправляет запросы в Telegram. Предзагрузка запрашивает последние сообщения первых трёх чатов. Превью используют миниатюры до 256 КиБ. Очистка освобождает кэш превью, аватарок и страниц в памяти, сохраняя историю и черновики.")
             }
             Section {
                 LabeledContent("Закреплённые чаты", value: account.preferences.pins.count.formatted())

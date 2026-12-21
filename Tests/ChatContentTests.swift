@@ -7,7 +7,7 @@ final class ChatContentTests: XCTestCase {
     func testInternalTelegramDestinations() {
         XCTAssertEqual(TelegramLink("@someone_else"), .chat("someone_else"))
         XCTAssertEqual(TelegramLink("HTTPS://T.ME/Example/"), .chat("Example"))
-        XCTAssertEqual(TelegramLink("t.me/ExampleBot?start=tag_42"), .chat("ExampleBot"))
+        XCTAssertEqual(TelegramLink("t.me/ExampleBot?start=tag_42"), .parameterized("ExampleBot"))
         XCTAssertEqual(TelegramLink("http://t.me/s/channel/132?single"), .post("https://t.me/channel/132"))
         XCTAssertEqual(TelegramLink("t.me/c/481/23"), .post("https://t.me/c/481/23"))
         XCTAssertEqual(TelegramLink("t.me/c/3012345678/42/63"), .post("https://t.me/c/3012345678/42/63"))
@@ -23,7 +23,7 @@ final class ChatContentTests: XCTestCase {
                       "https://evil.test/?a=@someone", "//t.me/example", "http://www.t.me/example",
                       "t.me/exam%70le", "t.me//example", "t.me/example#fragment", "t.me/abc/0",
                       "t.me/channel/99999999999999", "t.me/abc?start=https://evil.test", "t.me/foo/bar",
-                      "t.me/login/123", "t.me/proxy?server=example", "t.me/+12345",
+                      "t.me/login/123", "t.me/oauth?startapp=secret", "t.me/proxy?server=example", "t.me/+12345",
                       "t.me/share/url", "t.me/iv", "t.mе/example", "t.me/\u{202e}name",
                       "mailto:person@company", "tg://resolve?domain=user", "file:///t.me/user",
                       "javascript:alert(1)", "arivelna-internal:0", "[test](https://t.me/user)"] {
@@ -64,7 +64,7 @@ final class ChatContentTests: XCTestCase {
             td("inlineKeyboardButton", ["text": "Подпись", "type": td("inlineKeyboardButtonTypeUrl", ["url": $0])])
         }
         let keyboard = try XCTUnwrap(BotKeyboard(td("replyMarkupInlineKeyboard", ["rows": [buttons]])))
-        XCTAssertEqual(keyboard.rows, [[BotButton(title: "@example", action: .telegram(.chat("example")))]])
+        XCTAssertEqual(keyboard.rows, [[BotButton(title: "@example", action: .telegram(.parameterized("example")))]])
     }
 
     func testBasicReactionsOnlyAndNoRecentList() throws {

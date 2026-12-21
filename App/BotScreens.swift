@@ -93,3 +93,35 @@ struct BotPanelScreen: View {
         }
     }
 }
+
+struct CommandSuggestions: View {
+    let commands: [BotCommand]
+    let draft: String
+    let choose: (String) -> Void
+
+    var body: some View {
+        let options = BotCommand.suggestions(commands, for: draft.isEmpty ? "/" : draft)
+        if !options.isEmpty {
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    ForEach(options, id: \.text) { command in
+                        Button { choose(command.text) } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: command.text).font(.subheadline.weight(.medium))
+                                if !command.description.isEmpty {
+                                    Text(verbatim: command.description).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            .lineLimit(1).frame(maxWidth: 210, alignment: .leading)
+                            .padding(.horizontal, 12).frame(minHeight: 44)
+                            .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 13))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Вставляет команду в поле сообщения")
+                    }
+                }
+            }
+            .scrollIndicators(.hidden)
+        }
+    }
+}

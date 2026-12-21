@@ -53,6 +53,13 @@ final class TelegramAccount: Identifiable {
         cache.totalCostLimit = 4 * 1_048_576
         return cache
     }()
+    @ObservationIgnored private let thumbnails: NSCache<NSNumber, CGImage> = {
+        let cache = NSCache<NSNumber, CGImage>()
+        cache.countLimit = 24
+        cache.totalCostLimit = 6 * 1_048_576
+        return cache
+    }()
+    @ObservationIgnored private var thumbnailTasks = [Int64: Task<CGImage?, Never>]()
     @ObservationIgnored private var avatarDownloads = [Int64: Task<CGImage?, Never>]()
     private(set) var contactIDs = Set<Int64>()
     private(set) var bio = ""
@@ -105,18 +112,16 @@ final class TelegramAccount: Identifiable {
         }
         guard configuration.device.valid else { throw VaultError.storage }
         let archiveDirectory = directory.appending(path: "archive")
-        if configuration.archive == nil, !configuration.ghost.retainHistory,
-           FileManager.default.fileExists(atPath: archiveDirectory.appending(path: "history.sealed").path) {
-            configuration.archive = ArchiveSettings(scope: .off, retention: .forever)
-        }
         settings = configuration
         key = try LocalVault.accountKey(id, create: !FileManager.default.fileExists(atPath: directory.path))
         _ = try LocalVault.protectedDirectory(directory)
         tdDB = try LocalVault.protectedDirectory(directory.appending(path: "session"))
         tdFiles = try LocalVault.protectedDirectory(directory.appending(path: "media"))
-        history = try LocalHistory(directory: archiveDirectory, key: key, retention: configuration.archiveSettings.retention)
+        history = try LocalHistory(directory: archiveDirectory, key: key, retention: configuration.archiveSettings.retention,
+                                   limit: configuration.archiveSettings.byteLimit)
         drafts = LocalDrafts(file: directory.appending(path: "drafts.sealed"), key: key)
         preferencesFile = directory.appending(path: "chats.sealed")
+        thumbnails.totalCostLimit = configuration.archiveSettings.previewBudget
         if FileManager.default.fileExists(atPath: preferencesFile.path) {
             do {
                 preferences = try LocalVault.openSealed(ChatPreferences.self, in: preferencesFile, key: key)
@@ -126,6 +131,7 @@ final class TelegramAccount: Identifiable {
                 preferences.globalSearch = false
                 preferences.previews = false
                 preferences.avatars = false
+                preferences.showThumbnails = false
                 self.error = "Не удалось открыть настройки чатов. Их файл сохранён без изменений."
             }
         }
@@ -150,6 +156,7 @@ final class TelegramAccount: Identifiable {
         return isConnectedForUI && connection != "connectionStateWaitingForNetwork" ? .connecting : .offline
     }
 
+    var storageDirectory: URL { tdDB.deletingLastPathComponent() }
     var archiveSettings: ArchiveSettings { settings.archiveSettings }
 
     func archives(_ chat: ChatSummary) -> Bool {
@@ -163,7 +170,11 @@ final class TelegramAccount: Identifiable {
         update.ghost.retainHistory = archive.scope == .all
         try LocalVault.save(update, name: "settings.\(id.uuidString)")
         settings = update
-        history.setRetention(archive.retention)
+        if thumbnails.totalCostLimit != archive.previewBudget {
+            thumbnails.removeAllObjects()
+            thumbnails.totalCostLimit = archive.previewBudget
+        }
+        history.setRetention(archive.retention, limit: archive.byteLimit)
         if let currentChatID, let chat = chats[currentChatID], archive.includes(chat) {
             history.ingest(messages, chat: chat)
         }
@@ -336,6 +347,7 @@ final class TelegramAccount: Identifiable {
 
     func resolve(_ link: TelegramLink) async throws -> TelegramDestination {
         switch link {
+        case .parameterized: throw ClientError.missingLinkTarget
         case .chat(let name):
             return .chat(try await lookupChat(name), messageID: nil)
         case .story(let name, let id):
@@ -492,7 +504,9 @@ final class TelegramAccount: Identifiable {
                     page.append(contentsOf: older)
                 }
                 guard !Task.isCancelled, pendingPrefetch == id, currentChatID == nil, isConnectedForUI else { continue }
-                recent.insert(page, for: chats[id] ?? chat)
+                let live = chats[id] ?? chat
+                if archives(live) { history.ingest(page, chat: live) }
+                recent.insert(page, for: live)
                 recentExpiry?.cancel()
                 recentExpiry = Task { [weak self] in
                     do { try await Task.sleep(for: .seconds(45)) } catch { return }
@@ -541,6 +555,7 @@ final class TelegramAccount: Identifiable {
             else { throw ClientError.missingLinkTarget }
             page.append(ChatMessage(item, chat: live))
         }
+        if archives(live) { history.ingest(page, chat: live) }
         merge(page)
     }
 
@@ -600,6 +615,7 @@ final class TelegramAccount: Identifiable {
         let result = ChatMessage(raw, chat: chats[message.chatID])
         guard result.id == id, result.chatID == currentChatID, result.chatID == message.chatID,
               !result.ephemeral, !result.pending, !result.failed else { throw ClientError.replyUnavailable }
+        if let chat = chats[result.chatID], archives(chat) { history.ingest([result], chat: chat) }
         return result
     }
 
@@ -656,6 +672,28 @@ final class TelegramAccount: Identifiable {
     }
 
     func botCommands(in chat: ChatSummary) async throws -> [BotCommand] {
+        if chat.isGroup, !chat.isChannel {
+            let info: TDObject
+            if let id = chat.supergroupID, id > 0 {
+                info = try await request(td("getSupergroupFullInfo", ["supergroup_id": id]))
+            } else if let id = chat.basicGroupID, id > 0 {
+                info = try await request(td("getBasicGroupFullInfo", ["basic_group_id": id]))
+            } else { return [] }
+            try Task.checkCancellation()
+            var result = [BotCommand]()
+            var seen = Set<String>()
+            for bot in info.objects("bot_commands") {
+                guard let user = people[bot.int("bot_user_id")], user.isBot, let handle = user.username,
+                      TelegramLink("@" + handle) == .chat(handle) else { continue }
+                for raw in bot.objects("commands") {
+                    guard var command = BotCommand(raw) else { continue }
+                    command.text += "@" + handle
+                    if seen.insert(command.text).inserted { result.append(command) }
+                    if result.count >= 200 { return result }
+                }
+            }
+            return result
+        }
         guard chat.type == "chatTypePrivate", chat.peerID > 0 else { return [] }
         if people[chat.peerID] == nil {
             let user = try await request(td("getUser", ["user_id": chat.peerID]))
@@ -710,6 +748,55 @@ final class TelegramAccount: Identifiable {
         recentExpiry?.cancel()
         recent = RecentPages()
         clearAvatars()
+        for (fileID, task) in thumbnailTasks {
+            task.cancel()
+            post(td("cancelDownloadFile", ["file_id": fileID, "only_if_pending": false]))
+        }
+        thumbnailTasks.removeAll()
+        thumbnails.removeAllObjects()
+    }
+
+    func thumbnail(_ item: MessageThumbnail, chatID: Int64) async -> CGImage? {
+        let id = item.fileID
+        let key = NSNumber(value: id)
+        while !Task.isCancelled, preferences.showThumbnails, currentChatID == chatID,
+              isConnectedForUI, isReady, let session = client {
+            if id > 0, let image = thumbnails.object(forKey: key) { return image }
+            if id == 0 || ProcessInfo.processInfo.isLowPowerModeEnabled {
+                guard let embedded = item.embedded else { return nil }
+                return try? await MediaSafety.thumbnail(embedded)
+            }
+            if let task = thumbnailTasks[id] { return await task.value }
+            if thumbnailTasks.count >= 2, let pending = thumbnailTasks.values.first {
+                _ = await pending.value
+                continue
+            }
+            let task = Task<CGImage?, Never> {
+                defer {
+                    if client == session { post(td("deleteFile", ["file_id": id])) }
+                    if !Task.isCancelled { thumbnailTasks[id] = nil }
+                }
+                do {
+                    try Task.checkCancellation()
+                    let file = try await request(td("downloadFile", [
+                        "file_id": id, "priority": 2, "offset": 0, "limit": MessageThumbnail.limit + 1, "synchronous": true
+                    ]), seconds: 15)
+                    try Task.checkCancellation()
+                    let url = try item.checkedFile(file, database: tdDB, media: tdFiles)
+                    let image = try await MediaSafety.thumbnail(file: url)
+                    try Task.checkCancellation()
+                    guard client == session, currentChatID == chatID else { return nil }
+                    thumbnails.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+                    return image
+                } catch {
+                    guard !Task.isCancelled, let embedded = item.embedded else { return nil }
+                    return try? await MediaSafety.thumbnail(embedded)
+                }
+            }
+            thumbnailTasks[id] = task
+            return await task.value
+        }
+        return nil
     }
 
     private func clearAvatars() {
@@ -1118,7 +1205,11 @@ final class TelegramAccount: Identifiable {
             updateProxyStatusTimer()
         case "updateNewChat":
             let value = ChatSummary(object.object("chat"))
-            if !value.isSecret { chats[value.id] = value }
+            if !value.isSecret {
+                chats[value.id] = value
+                let last = object.object("chat").object("last_message")
+                if !last.isEmpty, archives(value) { history.enqueue(ChatMessage(last, chat: value), chat: value) }
+            }
         case "updateChatPhoto":
             chats[chat]?.avatar = AvatarPhoto(object.object("photo"))
         case "updateSupergroup":
@@ -1171,7 +1262,9 @@ final class TelegramAccount: Identifiable {
             for position in object.objects("positions") { summary.setPosition(position) }
             let value = object.object("last_message")
             summary.lastDate = value.isEmpty ? nil : value.int("date")
-            summary.preview = value.isEmpty ? "" : ChatMessage(value, chat: summary).preview
+            let last = value.isEmpty ? nil : ChatMessage(value, chat: summary)
+            summary.preview = last?.preview ?? ""
+            if let last, archives(summary) { history.enqueue(last, chat: summary) }
             chats[chat] = summary
         case "updateNewMessage", "updateMessageSendSucceeded", "updateMessageSendFailed":
             let raw = object.object("message")
@@ -1321,7 +1414,7 @@ extension TelegramAccount {
         change(&copy)
         guard copy != preferences else { return }
         try LocalVault.saveSealed(copy, in: preferencesFile, key: key)
-        if (!copy.avatars && preferences.avatars) || (!copy.preload && preferences.preload) { clearTransientCaches() }
+        if (!copy.showThumbnails && preferences.showThumbnails) || (!copy.avatars && preferences.avatars) || (!copy.preload && preferences.preload) { clearTransientCaches() }
         preferences = copy
     }
 

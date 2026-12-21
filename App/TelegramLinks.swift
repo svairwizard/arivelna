@@ -2,13 +2,19 @@ import SwiftUI
 
 enum TelegramLink: Hashable {
     case chat(String)
+    case parameterized(String)
     case post(String)
     case story(String, Int64)
     case invite(String)
 
+    var needsWarning: Bool {
+        if case .parameterized = self { return true }
+        return false
+    }
+
     var label: String {
         switch self {
-        case .chat(let name): "@\(name)"
+        case .chat(let name), .parameterized(let name): "@\(name)"
         case .story(let name, let id): "t.me/\(name)/s/\(id)"
         case .post(let url), .invite(let url): String(url.dropFirst("https://".count))
         }
@@ -18,7 +24,7 @@ enum TelegramLink: Hashable {
     private static let services: Set<String> = [
         "addemoji", "addlist", "addstickers", "addtheme", "apps", "auth", "bg",
         "boost", "c", "call", "confirmphone", "contact", "giftcode", "invoice", "iv", "joinchat",
-        "login", "m", "msg", "msg_url", "nft", "passport", "proxy", "s", "setlanguage",
+        "login", "oauth", "m", "msg", "msg_url", "nft", "passport", "proxy", "s", "setlanguage",
         "share", "socks", "stars", "tonsite", "web", "addstory", "settings", "resolve"
     ]
 
@@ -53,12 +59,17 @@ enum TelegramLink: Hashable {
                   path.dropFirst(2).allSatisfy({ Self.positive($0) != nil }) else { return nil }
         } else {
             guard Self.validName(name), !Self.services.contains(name.lowercased()) else { return nil }
-            if path.count == 1 {
+            // Retain only the destination. Even unknown commands require a warning.
+            let appPath = path.count == 2 && Self.validName(path[1]) &&
+                (name.lowercased().hasSuffix("bot") || query != nil)
+            if path.count == 1 || appPath {
                 if let query {
-                    // A bot link only opens its chat. Never pass along a payload.
-                    guard query.hasPrefix("start="), Self.validToken(String(query.dropFirst(6))) else { return nil }
+                    guard !query.isEmpty, query.utf8.allSatisfy({
+                        (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0)
+                            || "_-=&+.%".utf8.contains($0)
+                    }) else { return nil }
                 }
-                self = .chat(name)
+                self = query == nil && !appPath ? .chat(name) : .parameterized(name)
                 return
             }
             if path.count == 3, path[1] == "s", let id = Self.positive(path[2]), query == nil {
@@ -103,7 +114,8 @@ struct TelegramLinkButton: View {
 
     var body: some View {
         Button { open.wrappedValue = link } label: {
-            Label(link.label, systemImage: "arrow.forward.circle")
+            Label(link.needsWarning ? "\(link.label) · С параметрами" : link.label,
+                  systemImage: link.needsWarning ? "exclamationmark.triangle.fill" : "arrow.forward.circle")
         }
     }
 }
@@ -131,6 +143,9 @@ struct TelegramLinkText: View {
                 links[url] = link
                 output[range].link = url
                 output[range].underlineStyle = .single
+                if link.needsWarning {
+                    output[range].backgroundColor = Color.primary.opacity(0.14)
+                }
             }
         }
         text = output
@@ -138,7 +153,13 @@ struct TelegramLinkText: View {
     }
 
     var body: some View {
-        Text(text)
+        VStack(alignment: .leading, spacing: 4) {
+            if targets.values.contains(where: \.needsWarning) {
+                Label("Возможная реферальная ссылка", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.medium))
+            }
+            Text(text)
+        }
             .environment(\.openURL, OpenURLAction { url in
                 guard let link = targets[url] else { return .discarded }
                 open.wrappedValue = link
@@ -160,6 +181,7 @@ private struct TelegramNavigation: ViewModifier {
     let account: TelegramAccount
     let prepare: () -> Void
     @State private var pending: TelegramLink?
+    @State private var warning: String?
     @State private var destination: TelegramDestination?
     @State private var error: String?
 
@@ -171,6 +193,11 @@ private struct TelegramNavigation: ViewModifier {
             }
             .task(id: pending) {
                 guard let pending else { return }
+                if case .parameterized(let name) = pending {
+                    self.pending = nil
+                    warning = name
+                    return
+                }
                 prepare()
                 defer { if !Task.isCancelled { self.pending = nil } }
                 do {
@@ -189,6 +216,12 @@ private struct TelegramNavigation: ViewModifier {
                 case .story(let key):
                     MediaViewer(account: account, source: .story(key), pushed: true)
                 }
+            }
+            .alert("Ссылка с параметрами", isPresented: isPresent($warning), presenting: warning) { name in
+                Button("Открыть без параметров") { pending = .chat(name) }
+                Button("Отмена", role: .cancel) {}
+            } message: { name in
+                Text("Ссылка на @\(name) может содержать команду или реферальный код. Откроется только чат. Команда и код не отправятся.")
             }
             .alert("Не удалось открыть ссылку", isPresented: isPresent($error)) {
                 Button("ОК", role: .cancel) {}

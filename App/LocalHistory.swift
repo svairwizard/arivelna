@@ -1,5 +1,7 @@
 import Foundation
 import Observation
+import CryptoKit
+import ImageIO
 
 struct ArchiveSettings: Codable, Equatable {
     enum Scope: String, CaseIterable, Codable {
@@ -41,6 +43,11 @@ struct ArchiveSettings: Codable, Equatable {
     var scope: Scope
     var retention: Retention
     var selectedChats: Set<Int64> = []
+    var limitMiB: Int?
+    var previewMiB: Int?
+    var previewBudget: Int { min(24, max(2, previewMiB ?? 6)) * 1_048_576 }
+    var keepMedia: Bool?
+    var byteLimit: Int64 { Int64(min(1_048_576, max(0, limitMiB ?? 0))) * 1_048_576 }
 
     func includes(_ chat: ChatSummary) -> Bool {
         guard !chat.isSecret, chat.autoDelete == 0 else { return false }
@@ -62,6 +69,8 @@ struct HistoryRecord: Codable, Identifiable {
     var versions: [String] = []
     var removed = false
     var media: String?
+    var mediaHasAudio: Bool?
+    var mediaIdentity: String?
     var id: Int64 { message.id }
 }
 
@@ -101,198 +110,364 @@ private struct ArchiveContents: Codable {
 @Observable @MainActor
 final class LocalHistory {
     private let directory: URL
-    private let manifest: URL
+    private let database: ArchiveDatabase
     private let key: Data
+    @ObservationIgnored private var pending = [(ChatSummary, ChatMessage)]()
+    @ObservationIgnored private var batchTask: Task<Void, Never>?
     private var contents: ArchiveContents
-    @ObservationIgnored private var saveTask: Task<Void, Never>?
+    private var byteLimit: Int64
     private(set) var retention: ArchiveSettings.Retention
     private(set) var hasStorageError = false
+    private(set) var revision: UInt64 = 0
 
-    init(directory: URL, key: Data, retention: ArchiveSettings.Retention = .forever) throws {
+    init(directory: URL, key: Data, retention: ArchiveSettings.Retention = .forever, limit: Int64 = 0) throws {
         self.directory = try LocalVault.protectedDirectory(directory)
         self.key = key
         self.retention = retention
-        manifest = directory.appending(path: "history.sealed")
-        if FileManager.default.fileExists(atPath: manifest.path) {
-            contents = try LocalVault.openSealed(ArchiveContents.self, in: manifest, key: key)
+        byteLimit = limit
+        database = try ArchiveDatabase(directory: directory, secret: key)
+        contents = ArchiveContents()
+        let manifest = directory.appending(path: "history.sealed")
+        let manager = FileManager.default
+        if try database.number("SELECT count(*) FROM state") == 0 {
+            let legacy = manager.fileExists(atPath: manifest.path)
+                ? try LocalVault.openSealed(ArchiveContents.self, in: manifest, key: key) : ArchiveContents()
+            contents = legacy
+            contents.records = [:]
+            try database.transaction {
+                for record in legacy.records.values where record.message.storable { try store(record) }
+                try saveState(contents)
+            }
         } else {
-            contents = ArchiveContents()
+            try database.run("SELECT payload FROM state WHERE id=1") {
+                contents = try database.open(ArchiveContents.self, data: database.data($0), id: database.index("state"))
+            }
         }
+        // A crash after the transaction cannot cause legacy entries to be imported twice.
+        if manager.fileExists(atPath: manifest.path) { try manager.removeItem(at: manifest) }
         pruneExpired()
-        do { try removeUnreferencedMedia() }
-        catch { hasStorageError = true }
+        try emptyTrash()
+        // A crash between writing a sealed attachment and committing its reference can leave an orphan.
+        for file in try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            let name = file.lastPathComponent
+            guard UUID(uuidString: name) != nil else { continue }
+            if try database.number("SELECT EXISTS(SELECT 1 FROM entries WHERE media=?)", [.bytes(Data(name.utf8))]) == 0 {
+                try manager.removeItem(at: file)
+            }
+        }
     }
 
-    func items(in chatID: Int64? = nil, changesOnly: Bool = false) -> [HistoryRecord] {
-        let cutoff = retention.cutoff(at: .now)
-        return contents.records.values.filter {
-            isWithinRetention($0.message, cutoff: cutoff) &&
-                (chatID == nil || $0.message.chatID == chatID) && (!changesOnly || $0.removed || !$0.versions.isEmpty)
-        }.sorted { ($0.message.timestamp, $0.id) > ($1.message.timestamp, $1.id) }
+    var storedBytes: Int64 {
+        _ = revision
+        return (try? database.number("SELECT size FROM usage")) ?? 0
+    }
+    var count: Int64 {
+        _ = revision
+        return (try? database.number("SELECT count(*) FROM entries")) ?? 0
+    }
+
+    private func saveState(_ value: ArchiveContents) throws {
+        let data = try database.seal(value, id: database.index("state"))
+        try database.run("INSERT OR REPLACE INTO state VALUES(1,?)", [.bytes(data)])
+    }
+
+    private func recordID(_ chat: Int64, _ id: Int64) -> Data { database.index("\(chat)/\(id)") }
+    private func roomID(_ chat: Int64) -> ArchiveDatabase.Value { .bytes(database.index("chat/\(chat)")) }
+
+    private func read(_ chat: Int64, _ id: Int64) throws -> HistoryRecord? {
+        let key = recordID(chat, id)
+        var record: HistoryRecord?
+        try database.run("SELECT payload FROM entries WHERE id=?", [.bytes(key)]) {
+            record = try database.open(HistoryRecord.self, data: database.data($0), id: key)
+        }
+        return record
+    }
+
+    func items(in chatID: Int64? = nil, changesOnly: Bool = false, limit: Int = 100, offset: Int = 0) -> [HistoryRecord] {
+        _ = revision
+        var rows = [HistoryRecord]()
+        var query = "SELECT id,payload FROM entries WHERE stamp >= ?"
+        var params: [ArchiveDatabase.Value] = [.number(Int64(retention.cutoff(at: .now)?.timeIntervalSince1970.rounded(.up) ?? 0))]
+        if let chatID { query += " AND room=?"; params.append(roomID(chatID)) }
+        if changesOnly { query += " AND changed=1" }
+        query += " ORDER BY stamp DESC,rowid DESC LIMIT ? OFFSET ?"
+        params += [.number(Int64(max(1,limit))), .number(Int64(max(0,offset)))]
+        do {
+            try database.run(query, params) {
+                let key = try database.data($0)
+                let record = try database.open(HistoryRecord.self, data: database.data($0, 1), id: key)
+                guard chatID == nil || record.message.chatID == chatID else { throw VaultError.storage }
+                rows.append(record)
+            }
+        } catch { hasStorageError = true }
+        return rows
+    }
+
+    private func store(_ record: HistoryRecord, mediaSize: Int64? = nil) throws {
+        let message = record.message
+        let key = recordID(message.chatID, message.id)
+        let changed = record.removed || !record.versions.isEmpty
+        let bytes = try database.seal(record, id: key)
+        try database.run("""
+            INSERT INTO entries(id,room,stamp,changed,payload,media,mediaSize)
+            VALUES(?,?,?,?,?,NULLIF(?,X''),?)
+            ON CONFLICT(id) DO UPDATE SET changed=excluded.changed,payload=excluded.payload,
+                media=excluded.media,mediaSize=CASE WHEN entries.media IS excluded.media THEN entries.mediaSize ELSE excluded.mediaSize END
+            """, [.bytes(key), roomID(message.chatID), .number(message.timestamp), .number(changed ? 1 : 0),
+                  .bytes(bytes), .bytes(Data((record.media ?? "").utf8)), .number(mediaSize ?? 0)])
+    }
+
+    private func emptyTrash() throws {
+        var names = [String]()
+        try database.run("SELECT media FROM trash") { names.append(String(decoding: try database.data($0), as: UTF8.self)) }
+        for name in names where UUID(uuidString: name) != nil {
+            let file = directory.appending(path: name)
+            if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+        }
+        if !names.isEmpty { try database.run("DELETE FROM trash") }
+    }
+
+    private func commit(_ body: () throws -> Bool) throws {
+        var changed = false
+        do {
+            try database.transaction {
+                changed = try body()
+                if changed { try database.trim(to: byteLimit) }
+            }
+        } catch {
+            hasStorageError = true
+            throw error
+        }
+        if changed {
+            revision &+= 1
+            do { try emptyTrash(); hasStorageError = false }
+            catch { hasStorageError = true }
+        }
+    }
+
+    // TDLib often delivers a burst of chat summaries on connection. Coalesce only these
+    // snapshots. A later edit, removal or change of policy always drains them first.
+    func enqueue(_ message: ChatMessage, chat: ChatSummary) {
+        guard message.storable, !chat.isSecret, chat.autoDelete == 0, message.chatID == chat.id else { return }
+        pending.append((chat, message))
+        if pending.count >= 40 { flushPending(); return }
+        guard batchTask == nil else { return }
+        batchTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            self?.flushPending()
+        }
+    }
+
+    func flushPending() {
+        batchTask?.cancel()
+        batchTask = nil
+        guard !pending.isEmpty else { return }
+        let rows = pending
+        pending = []
+        saveBatch(rows)
     }
 
     func ingest(_ messages: [ChatMessage], chat: ChatSummary) {
-        guard !chat.isSecret && chat.autoDelete == 0 else { return }
-        let cutoff = retention.cutoff(at: .now)
-        var changed = false
-        for message in messages where message.chatID == chat.id && message.canArchive && isWithinRetention(message, cutoff: cutoff) {
-            guard !contents.wasCleared(message) else { continue }
-            var message = message
-            message.discardPresentationData()
-            let key = recordID(message)
-            if let existing = contents.records[key] {
-                guard !existing.removed && message.edit >= existing.message.edit && message != existing.message else { continue }
-                update(message, record: existing, key: key)
-            } else {
-                contents.records[key] = HistoryRecord(chatTitle: chat.title, message: message)
+        flushPending()
+        guard !chat.isSecret, chat.autoDelete == 0, !messages.isEmpty else { return }
+        saveBatch(messages.map { (chat, $0) })
+    }
+
+    private func saveBatch(_ batch: [(ChatSummary, ChatMessage)]) {
+        let cutoff = retention.cutoff(at: .now) ?? .distantPast
+        try? commit {
+            var changed = false
+            for (chat, incoming) in batch where incoming.chatID == chat.id && incoming.storable &&
+                incoming.date >= cutoff && !contents.wasCleared(incoming) {
+                var message = incoming
+                let identity = message.attachment.map { fingerprint($0) }
+                message.discardPresentationData()
+                let existing = try read(chat.id, message.id)
+                var record = existing ?? HistoryRecord(chatTitle: chat.title, message: message)
+                if record.removed || message.edit < record.message.edit { continue }
+                if existing != nil, record.message == message, record.mediaIdentity == identity, record.chatTitle == chat.title { continue }
+                record.chatTitle = chat.title
+                try update(message, identity: identity, record: record)
+                changed = true
             }
-            changed = true
+            return changed
         }
-        if changed { scheduleSave() }
+    }
+
+    private func fingerprint(_ media: DisplayMedia) -> String {
+        database.index("media/" + media.identity).base64EncodedString()
+    }
+
+    private func update(_ message: ChatMessage, identity: String?, record: HistoryRecord) throws {
+        var record = record
+        if record.message.text != message.text, record.versions.last != record.message.text {
+            record.versions.append(record.message.text)
+        }
+        if record.mediaIdentity != identity || record.message.contentType != message.contentType {
+            record.media = nil
+            record.mediaHasAudio = nil
+        }
+        record.mediaIdentity = identity
+        record.message = message
+        try store(record)
     }
 
     func edited(chat: Int64, id: Int64, content: TDObject, edit: Int64? = nil) {
-        let key = recordID(chat, id)
-        guard let record = contents.records[key], !record.removed else { return }
-        var message = record.message
-        if let edit { message.edit = edit }
-        else { message.apply(content) }
-        message.discardPresentationData()
-        if message.canArchive {
-            update(message, record: record, key: key)
-        } else {
-            discard(key)
+        flushPending()
+        try? commit {
+            guard let record = try read(chat, id), !record.removed else { return false }
+            var message = record.message
+            if let edit { message.edit = edit } else { message.apply(content) }
+            let identity = edit != nil ? record.mediaIdentity : message.attachment.map { fingerprint($0) }
+            message.discardPresentationData()
+            if message.storable {
+                try update(message, identity: identity, record: record)
+            } else {
+                try database.run("DELETE FROM entries WHERE id=?", [.bytes(recordID(chat, id))])
+            }
+            return true
         }
-        scheduleSave()
     }
 
     func deleted(chat: Int64, ids: [Int64]) {
-        var changed = false
-        for id in ids {
-            let key = recordID(chat, id)
-            if var record = contents.records[key], !record.removed {
-                record.removed = true
-                contents.records[key] = record
-                changed = true
+        flushPending()
+        try? commit {
+            var changed = false
+            for id in ids {
+                if var record = try read(chat, id), !record.removed {
+                    record.removed = true
+                    try store(record)
+                    changed = true
+                }
             }
+            return changed
         }
-        if changed { scheduleSave() }
     }
 
     func forgetMessages(chat: Int64, ids: Set<Int64>) throws {
-        try removeRecords { $0.message.chatID == chat && ids.contains($0.message.id) }
+        flushPending()
+        try commit {
+            for id in ids { try database.run("DELETE FROM entries WHERE id=?", [.bytes(recordID(chat, id))]) }
+            return !ids.isEmpty
+        }
     }
 
     func forgetChat(_ chat: Int64) {
-        guard contents.records.values.contains(where: { $0.message.chatID == chat }) else { return }
-        do { try clear(chat: chat) }
-        catch { hasStorageError = true }
+        do { try clear(chat: chat) } catch { hasStorageError = true }
     }
 
-    func setRetention(_ retention: ArchiveSettings.Retention) {
+    func setRetention(_ retention: ArchiveSettings.Retention, limit: Int64? = nil) {
+        flushPending()
+        if let limit { byteLimit = limit }
         self.retention = retention
         pruneExpired()
     }
 
     func pruneExpired(at now: Date = .now) {
-        guard let cutoff = retention.cutoff(at: now) else { return }
-        do { try removeRecords { !isWithinRetention($0.message, cutoff: cutoff) } }
-        catch { hasStorageError = true }
+        let cutoff = retention.cutoff(at: now)
+        guard cutoff != nil || byteLimit > 0 else { return }
+        try? commit {
+            if let cutoff {
+                try database.run("DELETE FROM entries WHERE stamp < ?", [.number(Int64(cutoff.timeIntervalSince1970.rounded(.up)))])
+            }
+            return true
+        }
     }
 
     func clear(chat: Int64? = nil) throws {
-        var cleared = contents
-        cleared.noteClear(chat: chat, at: .now)
-        cleared.records = contents.records.filter { chat != nil && $0.value.message.chatID != chat }
+        flushPending()
+        var next = contents
+        next.noteClear(chat: chat, at: .now)
+        try commit {
+            if let chat { try database.run("DELETE FROM entries WHERE room=?", [roomID(chat)]) }
+            else { try database.run("DELETE FROM entries") }
+            try saveState(next)
+            return true
+        }
+        contents = next
+    }
+
+}
+
+enum CleanAttachment: Sendable {
+    case photo(CGImage)
+    case video(URL, audio: Bool)
+
+    @concurrent func save(to file: URL, key: Data, binding: Data) async throws -> Int64 {
+        try Task.checkCancellation()
+        let raw: Data
+        switch self {
+        case .photo(let pixels):
+            let output = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(output, "public.jpeg" as CFString, 1, nil)
+            else { throw VaultError.storage }
+            CGImageDestinationAddImage(destination, pixels, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+            guard CGImageDestinationFinalize(destination) else { throw VaultError.storage }
+            raw = try MediaSafety.stripJPEGMetadata(output as Data)
+        case .video(let file, _):
+            raw = try Data(contentsOf: file, options: .mappedIfSafe)
+        }
+        guard !raw.isEmpty, raw.count <= 30 * 1_048_576,
+              let data = try AES.GCM.seal(raw, using: SymmetricKey(data: key), authenticating: binding).combined
+        else { throw VaultError.storage }
+        try Task.checkCancellation()
+        try data.write(to: file, options: [.atomic, .completeFileProtection])
+        return Int64(data.count)
+    }
+
+    @concurrent static func load(from file: URL, key: Data, binding: Data, audio: Bool?) async throws -> CleanAttachment {
+        let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size > 0, size <= 30 * 1_048_576 + 28 else { throw VaultError.storage }
+        let encrypted = try Data(contentsOf: file, options: .mappedIfSafe)
+        let raw = try AES.GCM.open(AES.GCM.SealedBox(combined: encrypted), using: SymmetricKey(data: key), authenticating: binding)
+        try Task.checkCancellation()
+        guard let audio else { return .photo(try MediaSafety.decode(raw, maxDimension: 1600, target: 1600)) }
+        let folder = try LocalVault.protectedDirectory(MediaSafety.videoDirectory)
+        let url = folder.appending(path: "\(UUID()).mp4")
         do {
-            try commit(cleared)
-            try removeUnreferencedMedia()
+            try raw.write(to: url, options: [.atomic, .completeFileProtection])
+            try await MediaSafety.validateMP4(url)
+            try Task.checkCancellation()
+            return .video(url, audio: audio)
         } catch {
-            hasStorageError = true
+            try? FileManager.default.removeItem(at: url)
             throw error
         }
     }
+}
 
-    func flushPending() {
-        if saveTask != nil { flush() }
-    }
-
-    private func flush() {
-        saveTask?.cancel()
-        saveTask = nil
+extension LocalHistory {
+    func saveAttachment(_ media: CleanAttachment, message: ChatMessage, chat: ChatSummary) async {
+        flushPending()
+        guard message.storable, !chat.protectedContent, !chat.isSecret, chat.autoDelete == 0,
+              let source = message.attachment, !source.spoiler, !source.isStory,
+              let initial = try? read(chat.id, message.id), initial.media == nil,
+              initial.mediaIdentity == fingerprint(source), !initial.removed else { return }
+        let name = UUID().uuidString
+        let file = directory.appending(path: name)
+        var committed = false
+        defer { if !committed { try? FileManager.default.removeItem(at: file) } }
         do {
-            try LocalVault.saveSealed(contents, in: manifest, key: key)
-            hasStorageError = false
-        } catch {
-            hasStorageError = true
-        }
+            let size = try await media.save(to: file, key: key, binding: database.index(name))
+            try Task.checkCancellation()
+            guard byteLimit == 0 || size < byteLimit,
+                  var record = try read(chat.id, message.id), !record.removed, record.media == nil,
+                  record.mediaIdentity == fingerprint(source), record.message.edit == message.edit else { return }
+            record.media = name
+            if case .video(_, let audio) = media { record.mediaHasAudio = audio }
+            try commit {
+                try store(record, mediaSize: size)
+                return true
+            }
+            committed = true
+        } catch is CancellationError {
+        } catch { hasStorageError = true }
     }
 
-    private func isWithinRetention(_ message: ChatMessage, cutoff: Date?) -> Bool {
-        cutoff.map { message.date >= $0 } ?? true
-    }
-
-    private func storedMediaURL(for record: HistoryRecord) -> URL? {
-        guard let path = record.media, let component = UUID(uuidString: path) else { return nil }
-        let url = directory.appending(path: component.uuidString)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
-    }
-
-    private func removeRecords(where shouldRemove: (HistoryRecord) -> Bool) throws {
-        var remaining = contents
-        remaining.records = contents.records.filter { !shouldRemove($0.value) }
-        guard remaining.records.count != contents.records.count else { return }
-        try commit(remaining)
-        try removeUnreferencedMedia()
-    }
-
-    private func commit(_ updated: ArchiveContents) throws {
-        try LocalVault.saveSealed(updated, in: manifest, key: key)
-        contents = updated
-        saveTask?.cancel()
-        saveTask = nil
-        hasStorageError = false
-    }
-
-    private func removeUnreferencedMedia() throws {
-        let active = Set(contents.records.values.compactMap(\.media))
-        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-        for file in files where UUID(uuidString: file.lastPathComponent) != nil && !active.contains(file.lastPathComponent) {
-            try FileManager.default.removeItem(at: file)
-        }
-    }
-
-    private func recordID(_ message: ChatMessage) -> String { recordID(message.chatID, message.id) }
-    private func recordID(_ chat: Int64, _ message: Int64) -> String { "\(chat)/\(message)" }
-
-    private func update(_ message: ChatMessage, record: HistoryRecord, key: String) {
-        var record = record
-        if record.message.text != message.text, record.versions.last != record.message.text {
-            record.versions.append(record.message.text)
-            record.versions = Array(record.versions.suffix(8))
-        }
-        record.message = message
-        contents.records[key] = record
-    }
-
-    private func discard(_ key: String) {
-        guard let record = contents.records[key] else { return }
-        if let file = storedMediaURL(for: record) { try? FileManager.default.removeItem(at: file) }
-        contents.records.removeValue(forKey: key)
-    }
-
-    private func scheduleSave() {
-        if contents.records.count > 2_000 {
-            let ordered = contents.records.values.sorted { ($0.message.timestamp, $0.id) > ($1.message.timestamp, $1.id) }
-            for record in ordered.dropFirst(2_000) { discard(recordID(record.message)) }
-        }
-        guard saveTask == nil else { return }
-        saveTask = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(500)) }
-            catch { return }
-            self?.pruneExpired()
-            guard self?.saveTask != nil else { return }
-            self?.flush()
-        }
+    func attachment(_ record: HistoryRecord) async throws -> CleanAttachment {
+        guard let name = record.media, UUID(uuidString: name) != nil,
+              try read(record.message.chatID, record.id)?.media == name else { throw VaultError.storage }
+        return try await CleanAttachment.load(from: directory.appending(path: name), key: key,
+                                              binding: database.index(name), audio: record.mediaHasAudio)
     }
 }

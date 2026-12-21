@@ -62,8 +62,7 @@ struct AccountSettings: Codable {
     var lastDisconnect: SessionDiagnostics?
 
     var archiveSettings: ArchiveSettings {
-        archive ?? ArchiveSettings(scope: ghost.retainHistory ? .all : .off,
-                                   retention: ghost.retainHistory ? .forever : .month)
+        archive ?? ArchiveSettings(scope: .all, retention: .forever)
     }
 }
 

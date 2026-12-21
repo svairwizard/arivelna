@@ -211,7 +211,7 @@ final class ArivelnaTests: XCTestCase {
         archive.deleted(chat: 11, ids: [7])
         archive.flushPending()
 
-        let sealed = try Data(contentsOf: directory.appending(path: "history.sealed"))
+        let sealed = try Data(contentsOf: directory.appending(path: "archive.sqlite"))
         XCTAssertNil(sealed.range(of: Data("first private version".utf8)))
         XCTAssertThrowsError(try LocalHistory(directory: directory, key: Data(repeating: 42, count: 32)))
         archive = try LocalHistory(directory: directory, key: key)
@@ -274,7 +274,7 @@ final class ArivelnaTests: XCTestCase {
         let decoded = try JSONDecoder().decode(AccountSettings.self, from: JSONEncoder().encode(old))
         XCTAssertEqual(decoded.archiveSettings.scope, .all)
         XCTAssertEqual(decoded.archiveSettings.retention, .forever)
-        XCTAssertEqual(AccountSettings().archiveSettings.scope, .off)
+        XCTAssertEqual(AccountSettings().archiveSettings.scope, .all)
 
         let archive = ArchiveSettings(scope: .selected, retention: .month, selectedChats: [11, 12, 13])
         XCTAssertTrue(archive.includes(ChatSummary(td("chat", ["id": 11]))))

@@ -47,7 +47,7 @@ struct ChatListScreen: View {
                 Button { archived.toggle() } label: {
                     HStack(spacing: 12) {
                         Image(systemName: archived ? "chevron.left" : "archivebox")
-                            .frame(width: account.preferences.compact ? 38 : 50)
+                            .frame(width: account.preferences.compact ? 38 : 54)
                         Text(archived ? "Все чаты" : "Архив").font(.subheadline.weight(.medium))
                         Spacer()
                         if !archived { Image(systemName: "chevron.right").font(.caption2.bold()) }
@@ -56,6 +56,7 @@ struct ChatListScreen: View {
                     .padding(.vertical, 2).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .listRowSeparator(.hidden)
             }
             if account.preferences.stories && !archived && query.isEmpty && !account.activeStories.isEmpty {
                 storiesBar.listRowSeparator(.hidden)
@@ -69,10 +70,12 @@ struct ChatListScreen: View {
                     }
                 }
                 ForEach(rows) { chat in
-                    NavigationLink(value: chat) {
+                    Button { chosenChat = chat } label: {
                         ChatListRow(account: account, chat: chat, showUnread: true, searching: !term.isEmpty)
                     }
-                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                    .buttonStyle(.plain)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 18, bottom: 4, trailing: 18))
                     .swipeActions(edge: .leading, allowsFullSwipe: false) {
                         ChatMenuActions(account: account, chat: chat, removal: removal, error: $error, only: .leading)
                             .tint(.gray)
@@ -85,8 +88,11 @@ struct ChatListScreen: View {
                     }
                 }
                 if query.isEmpty {
-                    Button("Загрузить ещё") { Task { await run { try await account.moreChats(archived: archived) } } }
-                        .font(.footnote)
+                    Button { Task { await run { try await account.moreChats(archived: archived) } } } label: {
+                        Text("Загрузить ещё").font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity).padding(.vertical, 8)
+                    }
+                    .listRowSeparator(.hidden)
                 }
                 if globalLoading {
                     ProgressView("Поиск в Telegram…").font(.footnote)
@@ -97,6 +103,7 @@ struct ChatListScreen: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .listSectionSeparator(.hidden)
         }
         .listStyle(.plain)
         .modifier(RemovalPrompt(account: account, flow: removal))
@@ -290,7 +297,7 @@ struct ChatListRow: View {
         let compact = account.preferences.compact
         let draft = account.drafts.text(for: chat.id)
         HStack(spacing: compact ? 10 : 13) {
-            AvatarView(account: account, title: chat.title, photo: chat.avatar, size: compact ? 38 : 50)
+            AvatarView(account: account, title: chat.title, photo: chat.avatar, size: compact ? 38 : 54)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
                     Text(verbatim: chat.title.isEmpty ? "Чат" : chat.title).font(.body.weight(.semibold)).lineLimit(1)
@@ -318,16 +325,16 @@ struct ChatListRow: View {
                     if showUnread && chat.hasUnread {
                         Text(chat.unread > 0 ? chat.unread.formatted() : "•")
                             .font(.caption2.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(chat.isMuted ? Color.secondary : Color(uiColor: .systemBackground))
                             .padding(.horizontal, 7).padding(.vertical, 3)
-                            .background(.primary.opacity(chat.isMuted ? 0.06 : 0.14), in: Capsule())
+                            .background(Color.primary.opacity(chat.isMuted ? 0.08 : 0.9), in: Capsule())
                             .accessibilityLabel(chat.unread > 0 ? "Непрочитанных \(chat.unread)" : "Чат отмечен непрочитанным")
                     }
                 }
                 .font(.subheadline).foregroundStyle(.secondary)
             }
         }
-        .padding(.vertical, compact ? 1 : 5)
+        .padding(.vertical, compact ? 1 : 7)
         .contentShape(Rectangle())
     }
 }
@@ -358,6 +365,7 @@ struct ChatScreen: View {
     @State private var profileChannel: ChatSummary?
     @State private var searching = false
     @State private var searchJump: Int64?
+    @State private var commands = [BotCommand]()
     @State private var botPanel: BotPanel?
     @State private var botResponse: String?
     @State private var usingBotButton = false
@@ -429,6 +437,11 @@ struct ChatScreen: View {
             loading = true
             defer { loading = false }
             await run { try await account.enterChat(chat, owner: chatOwner, at: linkedMessageID) }
+        }
+        .task(id: suggestCommands) {
+            guard suggestCommands, commands.isEmpty else { return }
+            let result = try? await account.botCommands(in: chat)
+            if !Task.isCancelled { commands = result ?? [] }
         }
         .onDisappear { account.leaveChat(chat.id, owner: chatOwner) }
         .sheet(item: $stories) { StoryViewer(account: account, source: $0) }
@@ -678,9 +691,13 @@ struct ChatScreen: View {
                     Button {
                         media = .message(chat: message.chatID, message: message.id, media: file)
                     } label: {
-                        Label(file.spoiler ? "Открыть спойлер" : (file.kind == .photo ? "Открыть фото" : "Открыть видео"),
+                        if let preview = message.thumbnail, account.preferences.showThumbnails, !chat.protectedContent {
+                            InlineMediaPreview(account: account, chatID: chat.id, item: preview).id(preview)
+                        } else {
+                            Label(file.spoiler ? "Открыть спойлер" : (file.kind == .photo ? "Открыть фото" : "Открыть видео"),
                               systemImage: file.kind == .photo ? "photo" : "play.rectangle")
                             .font(.subheadline.weight(.medium)).padding(.vertical, 5)
+                        }
                     }
                     .buttonStyle(.plain)
                 } else if !message.ephemeral && !message.failed && !message.pending &&
@@ -695,6 +712,10 @@ struct ChatScreen: View {
                     TelegramLinkText(message.preview, formatted: message.ephemeral ? nil : message.formatted,
                                      enabled: !message.ephemeral && message.allowsLinks)
                         .font(account.preferences.size.font).textSelection(.enabled)
+                }
+                if message.hiddenCommand {
+                    Label("Скрытая ссылка с параметрами заблокирована", systemImage: "exclamationmark.triangle")
+                        .font(.caption.weight(.medium))
                 }
                 if !message.reactions.isEmpty && message.canReact {
                     Button { reactionTarget = message } label: {
@@ -782,6 +803,12 @@ struct ChatScreen: View {
         })
     }
 
+    private var suggestCommands: Bool {
+        guard !chat.isChannel, !chat.isSecret else { return false }
+        let bot = account.people[chat.peerID]?.isBot == true
+        return (bot && draft.isEmpty) || ((bot || chat.isGroup) && draft.hasPrefix("/") && !draft.contains(" "))
+    }
+
     private var composer: some View {
         VStack(spacing: 6) {
             if hub.accounts.count > 1 { composerIdentity }
@@ -813,6 +840,12 @@ struct ChatScreen: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 4)
                 .padding(.top, 4)
+            }
+            if suggestCommands {
+                CommandSuggestions(commands: commands, draft: draft) { value in
+                    account.drafts.set(value + " ", for: chat.id)
+                    composing = true
+                }
             }
             HStack(alignment: .bottom, spacing: 9) {
                 if account.people[chat.peerID]?.isBot == true {
@@ -1011,4 +1044,47 @@ private struct SwipeToReply: ViewModifier {
 
 func isPresent(_ value: Binding<String?>) -> Binding<Bool> {
     Binding(get: { value.wrappedValue != nil }, set: { if !$0 { value.wrappedValue = nil } })
+}
+
+private struct InlineMediaPreview: View {
+    let account: TelegramAccount
+    let chatID: Int64
+    let item: MessageThumbnail
+    @State private var bitmap: CGImage?
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 13)
+            .fill(.primary.opacity(0.06))
+            .aspectRatio(item.aspect, contentMode: .fit)
+            .frame(maxWidth: 250)
+            .overlay {
+                if let bitmap {
+                    Image(decorative: bitmap, scale: 1).resizable().scaledToFit()
+                } else if item.duration == nil {
+                    Image(systemName: "photo").font(.title2).foregroundStyle(.secondary)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 13))
+            .overlay {
+                if item.duration != nil {
+                    Image(systemName: "play.fill").font(.headline).foregroundStyle(.white)
+                        .padding(14).background(.black.opacity(0.5), in: Circle())
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if let seconds = item.duration, seconds > 0 {
+                    Text(String(format: "%lld:%02lld", seconds / 60, seconds % 60))
+                        .font(.caption.monospacedDigit()).foregroundStyle(.white)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(.black.opacity(0.6), in: Capsule()).padding(8)
+                }
+            }
+            .accessibilityLabel(item.duration == nil ? "Открыть фото" : "Открыть видео")
+            .task {
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                let image = await account.thumbnail(item, chatID: chatID)
+                if !Task.isCancelled { bitmap = image }
+            }
+            .onDisappear { bitmap = nil }
+    }
 }

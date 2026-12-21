@@ -1,7 +1,14 @@
 import Foundation
 
 struct BotCommand: Hashable {
-    let text: String
+    var text: String
+
+    static func suggestions(_ commands: [BotCommand], for draft: String) -> [BotCommand] {
+        guard draft.first == "/", draft.utf8.count <= 66,
+              !draft.contains(where: \.isWhitespace) else { return [] }
+        let prefix = draft.lowercased()
+        return Array(commands.lazy.filter { $0.text.lowercased().hasPrefix(prefix) }.prefix(5))
+    }
     let description: String
 
     init?(_ raw: TDObject) {

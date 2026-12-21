@@ -73,10 +73,12 @@ struct StoryViewer: View {
 
 enum MediaSource: Identifiable {
     case story(StoryKey)
+    case stored(HistoryRecord)
     case message(chat: Int64, message: Int64, media: DisplayMedia)
 
     var id: String {
         switch self {
+        case .stored(let record): "stored/\(record.message.chatID)/\(record.id)"
         case .story(let key): "story/\(key.id)"
         case .message(let chat, let message, _): "message/\(chat)/\(message)"
         }
@@ -144,12 +146,14 @@ struct MediaViewer: View {
 
     private var title: String {
         switch source {
+        case .stored(let record): record.message.contentType == "messagePhoto" ? "Фото" : "Видео"
         case .story(let key): account.chats[key.chatID]?.title ?? account.people[key.chatID]?.name ?? "История"
         case .message(_, _, let media): media.kind == .photo ? "Фото" : "Видео"
         }
     }
 
     private var valid: Bool {
+        if case .stored = source { return true }
         guard account.isReady else { return false }
         if case .message(let chat, let id, let media) = source {
             return account.currentChatID == chat && account.messages.contains {
@@ -248,10 +252,42 @@ struct MediaViewer: View {
         playbackFile = nil
     }
 
+    private func keep(_ attachment: CleanAttachment) async {
+        guard case .message(let chatID, let id, let media) = source,
+              account.archiveSettings.keepMedia != false, let chat = account.chats[chatID], account.archives(chat),
+              let message = account.messages.first(where: { $0.chatID == chatID && $0.id == id && $0.attachment == media })
+        else { return }
+        await account.history.saveAttachment(attachment, message: message, chat: chat)
+    }
+
+    private func play(_ playback: URL, audioPresent: Bool) async {
+        guard !Task.isCancelled, valid, visible, phase == .active else {
+            try? FileManager.default.removeItem(at: playback)
+            if !Task.isCancelled && visible { dismiss() }
+            return
+        }
+        playbackFile = playback
+        let video = AVPlayer(url: playback)
+        video.allowsExternalPlayback = false
+        hasAudio = audioPresent
+        player = video
+        if audioPresent { await sound.configure(video, muted: sound.muted) }
+        guard player === video, visible, valid, !Task.isCancelled, phase == .active else { return }
+        video.play()
+    }
+
     private func prepare() async {
         do {
             let media: DisplayMedia
             switch source {
+            case .stored(let record):
+                let saved = try await account.history.attachment(record)
+                switch saved {
+                case .photo(let pixels):
+                    if visible && !Task.isCancelled { image = UIImage(cgImage: pixels) }
+                case .video(let file, let audio): await play(file, audioPresent: audio)
+                }
+                return
             case .story(let key):
                 let result = try await account.story(key)
                 guard let file = result.media, file.isStory else { throw ClientError.unsupportedMedia }
@@ -272,21 +308,11 @@ struct MediaViewer: View {
                 try Task.checkCancellation()
                 guard valid, visible else { return }
                 image = UIImage(cgImage: bitmap)
+                await keep(.photo(bitmap))
             case .video:
                 let (playback, audioPresent) = try await MediaSafety.video(file, story: media.isStory)
-                guard !Task.isCancelled, valid, visible, phase == .active else {
-                    try? FileManager.default.removeItem(at: playback)
-                    if !Task.isCancelled && visible { dismiss() }
-                    return
-                }
-                playbackFile = playback
-                let video = AVPlayer(url: playback)
-                video.allowsExternalPlayback = false
-                hasAudio = audioPresent
-                player = video
-                if audioPresent { await sound.configure(video, muted: sound.muted) }
-                guard player === video, visible, valid, !Task.isCancelled, phase == .active else { return }
-                video.play()
+                await play(playback, audioPresent: audioPresent)
+                if visible, playbackFile == playback { await keep(.video(playback, audio: audioPresent)) }
             }
         } catch is CancellationError {
         } catch let failure as ClientError {
@@ -307,8 +333,23 @@ enum MediaSafety {
         defer { try? handle.close() }
         let bytes = try handle.read(upToCount: maxBytes + 1) ?? Data()
         guard bytes.count <= maxBytes else { throw ClientError.oversized }
+        return try decode(bytes, maxDimension: avatar ? 640 : 8192, target: avatar ? 160 : 1600)
+    }
+
+    @concurrent static func thumbnail(_ data: Data) async throws -> CGImage {
+        guard data.count <= MessageThumbnail.limit else { throw ClientError.oversized }
+        return try decode(data, maxDimension: 640, target: 480)
+    }
+
+    @concurrent static func thumbnail(file: URL) async throws -> CGImage {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        return try await thumbnail(handle.read(upToCount: Int(MessageThumbnail.limit) + 1) ?? Data())
+    }
+
+    static func decode(_ bytes: Data, maxDimension: Int, target: Int) throws -> CGImage {
+        try Task.checkCancellation()
         let data = try stripJPEGMetadata(bytes)
-        let maxDimension = avatar ? 640 : 8192
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
@@ -316,7 +357,7 @@ enum MediaSafety {
               (1...maxDimension).contains(width), (1...maxDimension).contains(height), width * height <= 25_000_000,
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceThumbnailMaxPixelSize: avatar ? 160 : 1600,
+                kCGImageSourceThumbnailMaxPixelSize: target,
                 kCGImageSourceShouldCacheImmediately: true
               ] as CFDictionary) else { throw ClientError.unsupportedMedia }
         // The display and cache receive only a fresh pixel buffer, never the JPEG provider.

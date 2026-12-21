@@ -4,12 +4,13 @@ struct HistoryScreen: View {
     @Environment(\.dismiss) private var dismiss
     let account: TelegramAccount
     var chatID: Int64?
+    @State private var page = 0
     @State private var changesOnly = false
     @State private var confirmClear = false
     @State private var error: String?
 
     var body: some View {
-        let records = account.history.items(in: chatID, changesOnly: changesOnly)
+        let records = account.history.items(in: chatID, changesOnly: changesOnly, limit: 51, offset: page * 50)
         let chat = chatID.flatMap { account.chats[$0] }
         NavigationStack {
             List {
@@ -36,7 +37,9 @@ struct HistoryScreen: View {
                     }
                 }
                 Toggle("Только удаления и правки", isOn: $changesOnly)
-                ForEach(records, id: \.message) { record in
+                    .onChange(of: changesOnly) { page = 0 }
+                if page > 0 { Button("К новым записям") { page -= 1 } }
+                ForEach(records.prefix(50), id: \.message) { record in
                     NavigationLink {
                         HistoryRecordScreen(account: account, record: record)
                     } label: {
@@ -52,11 +55,12 @@ struct HistoryScreen: View {
                         }
                     }
                 }
+                if records.count > 50 { Button("К более ранним записям") { page += 1 } }
                 if records.isEmpty {
                     Text("Подходящих записей пока нет.")
                         .foregroundStyle(.secondary)
                 }
-                if !account.history.items(in: chatID).isEmpty {
+                if !records.isEmpty || !account.history.items(in: chatID, limit: 1).isEmpty {
                     Button("Очистить локальную историю", role: .destructive) { confirmClear = true }
                 }
                 if account.history.hasStorageError {
@@ -66,9 +70,9 @@ struct HistoryScreen: View {
             .navigationTitle("Локальная история")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
-            .task { account.history.pruneExpired() }
+            .task { account.history.flushPending(); account.history.pruneExpired() }
             .confirmationDialog("Удалить сохранённые копии?", isPresented: $confirmClear, titleVisibility: .visible) {
-                Button("Удалить копии", role: .destructive) { perform { try account.history.clear(chat: chatID) } }
+                Button("Удалить копии", role: .destructive) { perform { try account.history.clear(chat: chatID); page = 0 } }
                 Button("Отмена", role: .cancel) {}
             } message: {
                 Text(chatID == nil ? "Очистится локальный архив этого аккаунта на iPhone." : "Очистится локальный архив этого чата на iPhone.")
@@ -89,11 +93,15 @@ private struct HistoryRecordScreen: View {
     let account: TelegramAccount
     let record: HistoryRecord
     @State private var copy = false
+    @State private var showMedia = false
 
     var body: some View {
         List {
             Section(record.removed ? "Удалённое сообщение" : "Последняя версия") {
                 TelegramLinkText(record.message.preview).textSelection(.enabled)
+                if record.media != nil, ["messagePhoto", "messageVideo"].contains(record.message.contentType) {
+                    Button("Открыть сохранённую копию", systemImage: "internaldrive") { showMedia = true }
+                }
                 if record.message.canArchive {
                     Button("Отправить копию текста", systemImage: "arrowshape.turn.up.right") { copy = true }
                 }
@@ -108,6 +116,7 @@ private struct HistoryRecordScreen: View {
         }
         .navigationTitle(record.chatTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showMedia) { MediaViewer(account: account, source: .stored(record)) }
         .sheet(isPresented: $copy) { CopyScreen(account: account, message: record.message) }
     }
 }
