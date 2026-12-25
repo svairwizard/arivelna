@@ -9,7 +9,7 @@ final class ArchiveDatabase {
         case number(Int64), bytes(Data)
     }
 
-    private let db: OpaquePointer
+    private var db: OpaquePointer?
     private let key: SymmetricKey
     private let indexKey: SymmetricKey
 
@@ -24,7 +24,7 @@ final class ArchiveDatabase {
             throw VaultError.storage
         }
         db = handle
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
+        try FileManager.default.setAttributes(LocalVault.fileAttributes, ofItemAtPath: url.path)
         try execute("PRAGMA auto_vacuum=FULL")
         try execute("PRAGMA temp_store=MEMORY")
         try execute("PRAGMA cache_size=-512")
@@ -55,7 +55,14 @@ final class ArchiveDatabase {
             """)
     }
 
-    deinit { sqlite3_close(db) }
+    deinit { close() }
+
+    // A view can still hold the account after logout has removed its directory.
+    func close() {
+        guard let db else { return }
+        sqlite3_close_v2(db)
+        self.db = nil
+    }
 
     func index(_ name: String) -> Data {
         Data(HMAC<SHA256>.authenticationCode(for: Data(name.utf8), using: indexKey))
@@ -73,7 +80,7 @@ final class ArchiveDatabase {
     }
 
     private func execute(_ sql: String) throws {
-        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw VaultError.storage }
+        guard let db, sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw VaultError.storage }
     }
 
     func transaction(_ changes: () throws -> Void) throws {
@@ -89,7 +96,7 @@ final class ArchiveDatabase {
 
     func run(_ sql: String, _ values: [Value] = [], row: (OpaquePointer) throws -> Void = { _ in }) throws {
         var handle: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &handle, nil) == SQLITE_OK, let statement = handle else {
+        guard let db, sqlite3_prepare_v2(db, sql, -1, &handle, nil) == SQLITE_OK, let statement = handle else {
             throw VaultError.storage
         }
         defer { sqlite3_finalize(statement) }

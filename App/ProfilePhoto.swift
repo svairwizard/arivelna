@@ -76,8 +76,9 @@ struct ProfilePhotoEditor: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            if let preview, let bitmap = UIImage(data: preview.jpeg) {
-                Image(uiImage: bitmap).resizable().scaledToFill().frame(width: 92, height: 92).clipShape(Circle())
+            if let preview, let source = CGImageSourceCreateWithData(preview.jpeg as CFData, nil),
+               let bitmap = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+                Image(decorative: bitmap, scale: 1).resizable().scaledToFill().frame(width: 92, height: 92).clipShape(Circle())
                 HStack(spacing: 16) {
                     Button("Отмена") { self.preview = nil; selection = nil }
                     Button("Установить фото") { upload(preview) }.bold()

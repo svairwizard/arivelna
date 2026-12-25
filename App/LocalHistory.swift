@@ -258,6 +258,12 @@ final class LocalHistory {
         }
     }
 
+    func closeForErasure() {
+        batchTask?.cancel()
+        pending.removeAll()
+        database.close()
+    }
+
     func flushPending() {
         batchTask?.cancel()
         batchTask = nil
@@ -411,7 +417,7 @@ enum CleanAttachment: Sendable {
               let data = try AES.GCM.seal(raw, using: SymmetricKey(data: key), authenticating: binding).combined
         else { throw VaultError.storage }
         try Task.checkCancellation()
-        try data.write(to: file, options: [.atomic, .completeFileProtection])
+        try data.write(to: file, options: LocalVault.writeOptions)
         return Int64(data.count)
     }
 
@@ -425,7 +431,7 @@ enum CleanAttachment: Sendable {
         let folder = try LocalVault.protectedDirectory(MediaSafety.videoDirectory)
         let url = folder.appending(path: "\(UUID()).mp4")
         do {
-            try raw.write(to: url, options: [.atomic, .completeFileProtection])
+            try raw.write(to: url, options: LocalVault.writeOptions)
             try await MediaSafety.validateMP4(url)
             try Task.checkCancellation()
             return .video(url, audio: audio)

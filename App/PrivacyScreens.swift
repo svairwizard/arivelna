@@ -25,7 +25,7 @@ struct TelegramPrivacyScreen: View {
             }
         }
         .navigationTitle("Конфиденциальность")
-        .navigationBarTitleDisplayMode(.inline)
+        .inlineTitle()
     }
 }
 
@@ -76,7 +76,7 @@ private struct PrivacyRulesScreen: View {
         }
         .disabled(saving)
         .navigationTitle(setting.title)
-        .navigationBarTitleDisplayMode(.inline)
+        .inlineTitle()
         .toolbar {
             if original != nil, original != rules {
                 ToolbarItem(placement: .confirmationAction) {
@@ -366,7 +366,8 @@ private struct BlockedSendersScreen: View {
     let account: TelegramAccount
     @State private var stories = false
     @State private var senders: [PrivacySender] = []
-    @State private var total: Int64 = 0
+    @State private var nextOffset: Int?
+    @State private var requestID = UUID()
     @State private var loading = false
     @State private var selected: PrivacySender?
     @State private var confirming = false
@@ -388,19 +389,20 @@ private struct BlockedSendersScreen: View {
                         .buttonStyle(.borderless)
                 }
             }
-            if loading { ProgressView() }
+            if let nextOffset {
+                PageBoundary(cursor: nextOffset, loading: loading) { await load(more: true) }
+            } else if loading { ProgressView() }
             else if senders.isEmpty && error == nil { Text("Список пуст").foregroundStyle(.secondary) }
-            if senders.count < total { Button("Загрузить ещё") { Task { await load(more: true) } }.disabled(loading) }
             if let error { Text(error).foregroundStyle(.secondary) }
         }
         .navigationTitle("Заблокированные")
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .primaryAction) {
                 Button("Добавить", systemImage: "plus") { adding = true }
             }
         }
         .task(id: stories) { await load(more: false) }
-        .sheet(isPresented: $adding) {
+        .clientSheet(isPresented: $adding) {
             NavigationStack {
                 List {
                     ForEach(account.people.values.filter { $0.isContact && $0.id != account.myUserID }.sorted { $0.name < $1.name }) { user in
@@ -437,18 +439,26 @@ private struct BlockedSendersScreen: View {
 
     private func load(more: Bool) async {
         let list = stories
-        if !more { senders = []; total = 0 }
+        if more && (nextOffset == nil || loading) { return }
+        if !more { senders = []; nextOffset = nil }
+        let offset = nextOffset ?? 0
+        let token = UUID()
+        requestID = token
         loading = true
-        defer { if stories == list { loading = false } }
+        defer { if token == requestID { loading = false } }
         do {
-            let (page, count) = try await account.blockedSenders(stories: list, offset: senders.count)
+            let (page, count) = try await account.blockedSenders(stories: list, offset: offset)
             try Task.checkCancellation()
-            guard stories == list else { return }
-            senders.append(contentsOf: page)
-            total = page.isEmpty ? Int64(senders.count) : count
+            guard stories == list, token == requestID else { return }
+            var known = Set(senders.map(\.id))
+            senders.append(contentsOf: page.filter { known.insert($0.id).inserted })
+            let next = offset + page.count
+            nextOffset = !page.isEmpty && next < count ? next : nil
             error = nil
         } catch is CancellationError {
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            if token == requestID { self.error = error.localizedDescription }
+        }
     }
 }
 
@@ -475,7 +485,10 @@ private struct TelegramPasswordScreen: View {
                     SecureField("Повторите пароль", text: $repeatPassword).textContentType(.newPassword)
                     TextField("Подсказка", text: $hint)
                     TextField("Почта для восстановления", text: $email)
-                        .keyboardType(.emailAddress).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        #if os(iOS)
+                        .keyboardType(.emailAddress)
+                        #endif
+                        .literalInput().autocorrectionDisabled()
                     Button("Сохранить пароль") {
                         Task { await update { try await account.changePassword(old: current, new: password, hint: hint, email: email) } }
                     }

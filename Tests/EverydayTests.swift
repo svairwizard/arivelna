@@ -1,5 +1,5 @@
 import XCTest
-import UIKit
+import ImageIO
 @testable import Arivelna
 
 @MainActor
@@ -131,11 +131,7 @@ final class EverydayTests: XCTestCase {
     func testAvatarProducesFreshSquareJPEGWithoutTagsAndNeverSetsPublicFallback() async throws {
         let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
-        let image = UIGraphicsImageRenderer(size: CGSize(width: 124, height: 85)).image { canvas in
-            UIColor.gray.setFill()
-            canvas.fill(CGRect(x: 0, y: 0, width: 124, height: 85))
-        }
-        let input = try XCTUnwrap(image.jpegData(compressionQuality: 0.9))
+        let input = try TestImage.jpeg(width: 124, height: 85)
         let marker = Data("private-tag".utf8)
         var tagged = Data([0xff, 0xd8, 0xff, 0xfe, 0, UInt8(marker.count + 2)])
         tagged.append(marker)
@@ -145,8 +141,9 @@ final class EverydayTests: XCTestCase {
         let prepared = try await PreparedAvatar.load(url)
         XCTAssertNil(prepared.jpeg.range(of: marker))
         XCTAssertEqual(try MediaSafety.stripJPEGMetadata(prepared.jpeg), prepared.jpeg)
-        let result = try XCTUnwrap(UIImage(data: prepared.jpeg))
-        XCTAssertEqual(result.size.width, result.size.height)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(prepared.jpeg as CFData, nil))
+        let result = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        XCTAssertEqual(result.width, result.height)
         let request = prepared.uploadRequest(file: url)
         XCTAssertEqual(request.type, "setProfilePhoto")
         XCTAssertEqual(request["is_public"] as? Bool, false)

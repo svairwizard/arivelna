@@ -1,5 +1,5 @@
 import XCTest
-import UIKit
+import ImageIO
 @testable import Arivelna
 
 @MainActor
@@ -93,11 +93,7 @@ final class ArchiveAndChatTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: folder) }
         let history = try LocalHistory(directory: folder, key: key)
         let picture = photo(1)
-        let image = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20)).image { painter in
-            UIColor.gray.setFill()
-            painter.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
-        }
-        let pixels = try XCTUnwrap(image.cgImage)
+        let pixels = try TestImage.pixels(width: 20, height: 20)
         history.ingest([picture], chat: chat)
         let bytes = history.storedBytes
         await history.saveAttachment(.photo(pixels), message: picture, chat: chat)
@@ -174,10 +170,7 @@ final class ArchiveAndChatTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: playback) }
         XCTAssertEqual(savedAudio, audio)
         XCTAssertEqual(try Data(contentsOf: file), try Data(contentsOf: playback))
-        let thumb = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 48)).jpegData(withCompressionQuality: 0.8) {
-            UIColor.white.setFill()
-            $0.fill(CGRect(x: 0, y: 0, width: 64, height: 48))
-        }
+        let thumb = try TestImage.jpeg(width: 64, height: 48)
         let bitmap = try await MediaSafety.thumbnail(thumb)
         XCTAssertLessThanOrEqual(bitmap.width, 480)
         do {

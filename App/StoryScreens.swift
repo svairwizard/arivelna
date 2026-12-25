@@ -99,6 +99,7 @@ final class VideoSound {
         player.isMuted = true
         guard !muted else { return }
         Self.owner = player
+        #if os(iOS)
         // Keep activation and cleanup ordered, even during rapid swipes.
         let activated = await withCheckedContinuation { continuation in
             Self.queue.async {
@@ -114,6 +115,9 @@ final class VideoSound {
                 }
             }
         }
+        #else
+        let activated = true
+        #endif
         guard Self.owner === player, !self.muted, !Task.isCancelled else { return }
         unavailable = !activated
         player.volume = 1
@@ -123,9 +127,11 @@ final class VideoSound {
     func release(_ player: AVPlayer) {
         guard Self.owner === player else { return }
         Self.owner = nil
+        #if os(iOS)
         Self.queue.async {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
+        #endif
     }
 }
 
@@ -138,7 +144,7 @@ struct MediaViewer: View {
     @State var sound = VideoSound()
     @State private var hasAudio = false
     @State private var caption = ""
-    @State private var image: UIImage?
+    @State private var image: CGImage?
     @State private var player: AVPlayer?
     @State private var playbackFile: URL?
     @State private var error: String?
@@ -176,7 +182,7 @@ struct MediaViewer: View {
             if let error {
                 ContentUnavailableView("Не удалось открыть", systemImage: "exclamationmark.circle", description: Text(error))
             } else if let image {
-                Image(uiImage: image).resizable().scaledToFit().accessibilityLabel("Фото")
+                Image(decorative: image, scale: 1).resizable().scaledToFit().accessibilityLabel("Фото")
             } else if let player {
                 VideoPlayer(player: player)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -196,10 +202,10 @@ struct MediaViewer: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.vertical, 8)
         .navigationTitle(title)
-        .navigationBarTitleDisplayMode(.inline)
+        .inlineTitle()
         .toolbar {
             if let player {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .primaryAction) {
                     if hasAudio {
                         let silent = sound.muted || sound.unavailable
                         Button(silent ? "Включить звук" : "Выключить звук",
@@ -284,7 +290,7 @@ struct MediaViewer: View {
                 let saved = try await account.history.attachment(record)
                 switch saved {
                 case .photo(let pixels):
-                    if visible && !Task.isCancelled { image = UIImage(cgImage: pixels) }
+                    if visible && !Task.isCancelled { image = pixels }
                 case .video(let file, let audio): await play(file, audioPresent: audio)
                 }
                 return
@@ -307,7 +313,7 @@ struct MediaViewer: View {
                 let bitmap = try await MediaSafety.photo(file, avatar: false)
                 try Task.checkCancellation()
                 guard valid, visible else { return }
-                image = UIImage(cgImage: bitmap)
+                image = bitmap
                 await keep(.photo(bitmap))
             case .video:
                 let (playback, audioPresent) = try await MediaSafety.video(file, story: media.isStory)
@@ -546,7 +552,7 @@ enum MediaSafety {
                 guard try await track.load(.metadata).isEmpty else { throw ClientError.unsupportedMedia }
             }
             try Task.checkCancellation()
-            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: target.path)
+            try FileManager.default.setAttributes(LocalVault.fileAttributes, ofItemAtPath: target.path)
             return (target, sourceAudio != nil)
         } catch {
             try? FileManager.default.removeItem(at: target)

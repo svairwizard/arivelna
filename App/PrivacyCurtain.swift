@@ -1,3 +1,4 @@
+#if os(iOS)
 import UIKit
 
 @MainActor
@@ -36,3 +37,4 @@ final class PrivacyCurtain {
         curtain = cover
     }
 }
+#endif

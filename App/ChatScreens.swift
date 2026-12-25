@@ -14,8 +14,28 @@ struct ChatListScreen: View {
     @State private var knownSearch: [ChatSummary] = []
     @State private var network = false
     @State private var composingNew = false
+    #if os(macOS)
+    @Environment(\.macDestination) private var macDestination
+    #endif
     @State private var chosenChat: ChatSummary?
     @State private var error: String?
+
+    private func choose(_ chat: ChatSummary) {
+        #if os(macOS)
+        if let macDestination {
+            macDestination.wrappedValue = .chat(chat, messageID: nil)
+            return
+        }
+        #endif
+        chosenChat = chat
+    }
+
+    private struct ListContext: Equatable {
+        let archived: Bool
+        let browsing: Bool
+        let connected: Bool
+        let ready: Bool
+    }
 
     private var pastedURL: String? {
         let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -40,7 +60,11 @@ struct ChatListScreen: View {
     }
 
     var body: some View {
+        let pages = archived ? account.archivePages : account.mainPages
+        let context = ListContext(archived: archived, browsing: query.isEmpty, connected: account.isConnectedForUI,
+                                  ready: account.connection == "connectionStateReady")
         let rows = pastedURL == nil ? chats : []
+        let prefetchID = query.isEmpty && rows.count > 6 ? rows[rows.count - 6].id : nil
         let upcoming = query.isEmpty && account.preferences.preload ? Array(rows.prefix(RecentPages.limit).map(\.id)) : []
         List {
             if query.isEmpty {
@@ -70,12 +94,20 @@ struct ChatListScreen: View {
                     }
                 }
                 ForEach(rows) { chat in
-                    Button { chosenChat = chat } label: {
+                    Button { choose(chat) } label: {
                         ChatListRow(account: account, chat: chat, showUnread: true, searching: !term.isEmpty)
                     }
                     .buttonStyle(.plain)
                     .listRowSeparator(.hidden)
+                    #if os(macOS)
+                    .listRowBackground(account.currentChatID == chat.id ? Color.primary.opacity(0.09) : .clear)
+                    #endif
                     .listRowInsets(EdgeInsets(top: 4, leading: 18, bottom: 4, trailing: 18))
+                    .onAppear {
+                        // Start while there are still several rows left to scroll.
+                        guard chat.id == prefetchID, pages.page > 0, pages.failure == nil else { return }
+                        Task { await account.loadChats(archived: context.archived) }
+                    }
                     .swipeActions(edge: .leading, allowsFullSwipe: false) {
                         ChatMenuActions(account: account, chat: chat, removal: removal, error: $error, only: .leading)
                             .tint(.gray)
@@ -87,36 +119,56 @@ struct ChatListScreen: View {
                         ChatMenuActions(account: account, chat: chat, removal: removal, error: $error)
                     }
                 }
-                if query.isEmpty {
-                    Button { Task { await run { try await account.moreChats(archived: archived) } } } label: {
-                        Text("Загрузить ещё").font(.footnote.weight(.medium)).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity).padding(.vertical, 8)
+                if query.isEmpty && !pages.finished && account.isConnectedForUI {
+                    if let failure = pages.failure {
+                        Text(failure).font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        PageBoundary(cursor: pages.page, loading: pages.loading) {
+                            await account.loadChats(archived: context.archived)
+                        }
+                        .id(archived)
                     }
-                    .listRowSeparator(.hidden)
                 }
                 if globalLoading {
                     ProgressView("Поиск в Telegram…").font(.footnote)
                 } else if let searchError {
                     Text(searchError).font(.footnote).foregroundStyle(.secondary)
-                } else if rows.isEmpty && pastedURL == nil {
+                } else if rows.isEmpty && pastedURL == nil && (!query.isEmpty || pages.finished) {
                     Text(account.connection == "connectionStateReady" ? "Чаты не найдены" : account.connectionStatus.title)
                         .foregroundStyle(.secondary)
                 }
             }
+            #if os(iOS)
             .listSectionSeparator(.hidden)
+            #endif
         }
         .listStyle(.plain)
         .modifier(RemovalPrompt(account: account, flow: removal))
+        #if os(macOS)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            HStack(spacing: 10) {
+                TextField(account.preferences.globalSearch ? "Поиск в Telegram" : "Поиск в моих чатах", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .onExitCommand { query = "" }
+                chatMenu
+                Button("Новое сообщение", systemImage: "square.and.pencil") { composingNew = true }
+                    .keyboardShortcut("n")
+            }
+            .padding(12).buttonStyle(.borderless).labelStyle(.iconOnly)
+            .background(.bar)
+        }
+        #else
         .searchable(text: $query, prompt: account.preferences.globalSearch ? "Поиск в Telegram" : "Поиск в моих чатах")
+        #endif
         .autocorrectionDisabled()
-        .textInputAutocapitalization(.never)
+        .literalInput()
         .onChange(of: term) { _, _ in
             publicSearch = []
             knownSearch = []
             searchError = nil
         }
         .navigationTitle(archived ? "Архив" : "Чаты")
-        .navigationBarTitleDisplayMode(.inline)
+        .inlineTitle()
         .navigationDestination(for: ChatSummary.self) { chat in
             ChatScreen(account: account, initialChat: chat)
         }
@@ -128,33 +180,27 @@ struct ChatListScreen: View {
                 let matches = try await account.searchChats(input, globally: false)
                 try Task.checkCancellation()
                 if input == term { knownSearch = matches }
-                try? await account.listChats(archived: true)
+                await account.loadChats(archived: true, initial: true)
             } catch {}
         }
         .task(id: account.preferences.globalSearch ? term : "") {
             publicSearch = []
             await searchTelegram(account.preferences.globalSearch ? term : "")
         }
+        #if os(iOS)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button(account.connectionStatus.title, systemImage: account.connectionStatus.icon) { network = true }
-                    Button("Локальная история", systemImage: "clock.arrow.circlepath") { history = true }
-                } label: {
-                    Label("Список чатов", systemImage: account.connectionStatus == .proxyUnavailable
-                          || account.connectionStatus == .offline ? "exclamationmark.shield" : "ellipsis.circle")
-                }
-            }
+            ToolbarItem(placement: .topBarTrailing) { chatMenu }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Новое сообщение", systemImage: "square.and.pencil") { composingNew = true }
             }
         }
-        .sheet(isPresented: $composingNew) {
+        #endif
+        .clientSheet(isPresented: $composingNew) {
             NavigationStack {
                 ContactsScreen(account: account) { chat in
                     guard composingNew else { return }
                     composingNew = false
-                    chosenChat = chat
+                    choose(chat)
                 }
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Отмена") { composingNew = false } }
@@ -167,20 +213,43 @@ struct ChatListScreen: View {
             do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
             await account.preload(upcoming)
         }
-        .task(id: archived) { await run { try await account.listChats(archived: archived) } }
+        .task(id: context) {
+            guard context.connected, context.browsing else { return }
+            if pages.page == 0 || (context.ready && pages.failure != nil) {
+                await account.loadChats(archived: context.archived)
+            }
+        }
         .task { await account.restorePins() }
         .task(id: account.preferences.stories) {
             if account.preferences.stories { try? await account.refreshStories() }
         }
         .refreshable {
-            await run { try await account.moreChats(archived: archived) }
+            await account.loadChats(archived: archived)
             if !archived && account.preferences.stories { try? await account.refreshStories() }
         }
-        .sheet(item: $postStories) { StoryViewer(account: account, source: $0) }
-        .sheet(isPresented: $history) { HistoryScreen(account: account) }
-        .sheet(isPresented: $network) { ProxyScreen(hub: hub) }
+        .clientSheet(item: $postStories) { StoryViewer(account: account, source: $0) }
+        .clientSheet(isPresented: $history) { HistoryScreen(account: account) }
+        .clientSheet(isPresented: $network) { ProxyScreen(hub: hub) }
         .telegramNavigation(account: account) { postStories = nil; history = false }
         .alert("Чаты", isPresented: isPresent($error)) { Button("ОК", role: .cancel) {} } message: { Text(error ?? "") }
+    }
+
+    private var chatMenu: some View {
+        Menu {
+            #if os(macOS)
+            Button("Обновить", systemImage: "arrow.clockwise") {
+                Task {
+                    await account.loadChats(archived: archived)
+                    if !archived && account.preferences.stories { try? await account.refreshStories() }
+                }
+            }
+            #endif
+            Button(account.connectionStatus.title, systemImage: account.connectionStatus.icon) { network = true }
+            Button("Локальная история", systemImage: "clock.arrow.circlepath") { history = true }
+        } label: {
+            Label("Список чатов", systemImage: account.connectionStatus == .proxyUnavailable
+                  || account.connectionStatus == .offline ? "exclamationmark.shield" : "ellipsis.circle")
+        }
     }
 
     private func searchTelegram(_ input: String) async {
@@ -235,11 +304,6 @@ struct ChatListScreen: View {
         account.chats[id]?.title ?? account.people[id]?.name ?? "Истории"
     }
 
-    private func run(_ action: () async throws -> Void) async {
-        do { try await action() }
-        catch is CancellationError {}
-        catch { self.error = error.localizedDescription }
-    }
 }
 
 struct AvatarView: View {
@@ -325,7 +389,7 @@ struct ChatListRow: View {
                     if showUnread && chat.hasUnread {
                         Text(chat.unread > 0 ? chat.unread.formatted() : "•")
                             .font(.caption2.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(chat.isMuted ? Color.secondary : Color(uiColor: .systemBackground))
+                            .foregroundStyle(chat.isMuted ? Color.secondary : Color.chatBackground)
                             .padding(.horizontal, 7).padding(.vertical, 3)
                             .background(Color.primary.opacity(chat.isMuted ? 0.08 : 0.9), in: Capsule())
                             .accessibilityLabel(chat.unread > 0 ? "Непрочитанных \(chat.unread)" : "Чат отмечен непрочитанным")
@@ -344,6 +408,7 @@ struct ChatScreen: View {
     let account: TelegramAccount
     let initialChat: ChatSummary
     var linkedMessageID: Int64? = nil
+    var onRemoved: (() -> Void)? = nil
     @State private var chatOwner = UUID()
     @State private var removal = RemovalFlow()
     @State private var selected = Set<Int64>()
@@ -370,6 +435,7 @@ struct ChatScreen: View {
     @State private var botResponse: String?
     @State private var usingBotButton = false
     @State private var loadingOlder = false
+    @State private var nearStart = false
     @State private var topID: Int64?
     @State private var nearBottom = true
     @State private var media: MediaSource?
@@ -390,14 +456,17 @@ struct ChatScreen: View {
             switch target {
             case .messages(let ids):
                 if let replyTo, ids.contains(replyTo.messageID) { self.replyTo = nil }
-            case .chat, .leave: dismiss()
+            case .chat, .leave:
+                if let onRemoved { onRemoved() } else { dismiss() }
             case .clear: replyTo = nil
             }
         }))
-        .sheet(item: $editing) { EditMessageScreen(account: account, message: $0) }
+        .clientSheet(item: $editing) { EditMessageScreen(account: account, message: $0) }
         .navigationTitle(chat.title)
-        .navigationBarTitleDisplayMode(.inline)
+        .inlineTitle()
+        #if os(iOS)
         .toolbarVisibility(.hidden, for: .tabBar)
+        #endif
         .toolbar {
             if chat.peerID > 0 {
                 ToolbarItem(placement: .principal) {
@@ -424,10 +493,10 @@ struct ChatScreen: View {
                     }
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .primaryAction) {
                 Button("Поиск по сообщениям", systemImage: "magnifyingglass") { searching = true }
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .primaryAction) {
                 Menu("Действия с чатом", systemImage: "ellipsis.circle") {
                     chatActions
                 }
@@ -444,15 +513,15 @@ struct ChatScreen: View {
             if !Task.isCancelled { commands = result ?? [] }
         }
         .onDisappear { account.leaveChat(chat.id, owner: chatOwner) }
-        .sheet(item: $stories) { StoryViewer(account: account, source: $0) }
-        .sheet(isPresented: $history) { HistoryScreen(account: account, chatID: chat.id) }
-        .sheet(isPresented: $searching) {
+        .clientSheet(item: $stories) { StoryViewer(account: account, source: $0) }
+        .clientSheet(isPresented: $history) { HistoryScreen(account: account, chatID: chat.id) }
+        .clientSheet(isPresented: $searching) {
             LocalChatSearchScreen(account: account, chat: chat) { id in
                 searchJump = id
                 searching = false
             }
         }
-        .sheet(item: $botPanel) { panel in
+        .clientSheet(item: $botPanel) { panel in
             BotPanelScreen(account: account, chat: chat, panel: panel) { text in
                 botPanel = nil
                 switch panel {
@@ -464,11 +533,11 @@ struct ChatScreen: View {
                 }
             }
         }
-        .sheet(item: $copy) { CopyScreen(account: account, message: $0) }
+        .clientSheet(item: $copy) { CopyScreen(account: account, message: $0) }
         .alert("Ответ бота", isPresented: isPresent($botResponse)) {
             Button("ОК", role: .cancel) {}
         } message: { Text(verbatim: botResponse ?? "") }
-        .sheet(item: $profile) { target in
+        .clientSheet(item: $profile) { target in
             InterlocutorProfileScreen(account: account, userID: target.id) { channel in
                 profile = nil
                 profileChannel = channel
@@ -502,13 +571,9 @@ struct ChatScreen: View {
         Button("Локальная история", systemImage: "clock.arrow.circlepath") { history = true }
         if chat.peerID != 0 {
             Button("Профиль собеседника") { profile = ProfileTarget(id: chat.peerID) }
-            Button("ID собеседника \(chat.peerID)") { UIPasteboard.general.setItems(
-                [["public.utf8-plain-text": String(chat.peerID)]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)]
-            ) }
+            Button("ID собеседника \(chat.peerID)") { PrivateClipboard.copy(String(chat.peerID)) }
         }
-        Button("ID чата \(chat.id)") { UIPasteboard.general.setItems(
-            [["public.utf8-plain-text": String(chat.id)]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)]
-        ) }
+        Button("ID чата \(chat.id)") { PrivateClipboard.copy(String(chat.id)) }
     }
 
     private var selectionBar: some View {
@@ -532,6 +597,11 @@ struct ChatScreen: View {
         else { error = "За один раз можно выбрать до 100 сообщений." }
     }
 
+    private func olderCursor(_ messages: [ChatMessage]) -> Int64? {
+        guard nearStart, !loading, account.hasOlder, account.isConnectedForUI else { return nil }
+        return messages.first?.id
+    }
+
     private var timeline: some View {
         let messages = account.currentChatID == chat.id ? account.messages : []
         let visibleHistory = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) })
@@ -539,10 +609,6 @@ struct ChatScreen: View {
         return ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
-                    if !loading && account.hasOlder && !messages.isEmpty {
-                        Button(loadingOlder ? "Загрузка…" : "Сообщения раньше") { loadingOlder = true }
-                            .font(.footnote).disabled(loadingOlder).frame(maxWidth: .infinity, minHeight: 32)
-                    }
                     if loading && messages.isEmpty { ProgressView().frame(maxWidth: .infinity) }
                     ForEach(messages) { message in
                         let original = message.reply?.sameChatMessageID.flatMap { visibleHistory[$0] }
@@ -588,24 +654,35 @@ struct ChatScreen: View {
                 .scrollTargetLayout()
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
+                #if os(iOS)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                #endif
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(.bottom, for: .alignment)
             .scrollPosition(id: $topID, anchor: .top)
+            #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
+            #endif
             .onScrollGeometryChange(for: Bool.self) { g in
                 g.visibleRect.maxY >= g.contentSize.height - 70
             } action: { _, close in nearBottom = close }
             .onScrollGeometryChange(for: Bool.self) { g in
-                g.visibleRect.minY < 320 && g.contentSize.height > g.containerSize.height + 320
-            } action: { _, close in
-                if close && !loading && !loadingOlder && account.hasOlder { loadingOlder = true }
-            }
-            .task(id: loadingOlder) {
-                guard loadingOlder else { return }
+                g.containerSize.height > 0 && g.visibleRect.minY < 380
+            } action: { _, close in nearStart = close }
+            .task(id: olderCursor(messages)) {
+                guard let cursor = olderCursor(messages) else { return }
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                loadingOlder = true
                 defer { loadingOlder = false }
-                guard let first = messages.first, account.hasOlder else { return }
-                await run { try await account.loadHistory(chat, before: first.id) }
+                await run { try await account.loadHistory(chat, before: cursor) }
+            }
+            .overlay(alignment: .top) {
+                if loadingOlder {
+                    ProgressView().controlSize(.small).padding(7)
+                        .background(.regularMaterial, in: Circle()).allowsHitTesting(false)
+                }
             }
             .onChange(of: messages.count) { _, _ in
                 if !selected.isEmpty { selected.formIntersection(visibleHistory.keys) }
@@ -642,8 +719,8 @@ struct ChatScreen: View {
                 }
             }
         }
-        .sheet(item: $media) { MediaViewer(account: account, source: $0) }
-        .sheet(item: $reactionTarget) { target in
+        .clientSheet(item: $media) { MediaViewer(account: account, source: $0) }
+        .clientSheet(item: $reactionTarget) { target in
             ReactionPicker(account: account, message: target) { emoji, remove in
                 reactionTarget = nil
                 Task { await run { try await account.react(target, emoji: emoji, remove: remove) } }
@@ -765,7 +842,7 @@ struct ChatScreen: View {
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 9)
-            .background(message.outgoing ? Color.primary.opacity(0.115) : Color(uiColor: .secondarySystemBackground),
+            .background(message.outgoing ? Color.primary.opacity(0.115) : Color.incomingBubble,
                         in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             .contextMenu {
                 if message.canReact {
@@ -782,8 +859,7 @@ struct ChatScreen: View {
                 }
                 if !message.ephemeral && !message.text.isEmpty && !chat.protectedContent {
                     Button("Скопировать", systemImage: "doc.on.doc") {
-                        UIPasteboard.general.setItems([["public.utf8-plain-text": message.displayText]],
-                            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
+                        PrivateClipboard.copy(message.displayText)
                     }
                 }
                 if message.id > 0 && !message.pending {
@@ -796,11 +872,18 @@ struct ChatScreen: View {
                     Button("Отправить копию текста", systemImage: "arrowshape.turn.up.right") { copy = message }
                 }
             }
+            #if os(iOS)
+            .modifier(SwipeToReply(enabled: target != nil && selected.isEmpty) {
+                if let target { startReply(target) }
+            })
+            #endif
             if !message.outgoing { Spacer(minLength: 32) }
         }
+        #if os(macOS)
         .modifier(SwipeToReply(enabled: target != nil) {
             if let target { startReply(target) }
         })
+        #endif
     }
 
     private var suggestCommands: Bool {
@@ -813,7 +896,7 @@ struct ChatScreen: View {
         VStack(spacing: 6) {
             if hub.accounts.count > 1 { composerIdentity }
             if account.drafts.hasStorageError {
-                Label("Не удалось сохранить черновик на iPhone.", systemImage: "exclamationmark.circle")
+                Label("Не удалось сохранить черновик на \(ClientPlatform.device).", systemImage: "exclamationmark.circle")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let replyTo {
@@ -862,6 +945,9 @@ struct ChatScreen: View {
                     let cleaned = TextSafety.clean(text)
                     account.drafts.set(cleaned, for: chat.id)
                 }), axis: .vertical)
+                    #if os(macOS)
+                    .textFieldStyle(.plain)
+                    #endif
                     .focused($composing)
                     .autocorrectionDisabled()
                     .lineLimit(1...4)
@@ -890,6 +976,10 @@ struct ChatScreen: View {
                 }
                 .labelStyle(.iconOnly)
                 .font(.title)
+                #if os(macOS)
+                .buttonStyle(.plain)
+                .keyboardShortcut(.return, modifiers: .command)
+                #endif
                 .frame(width: 36, height: 40)
                 .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
@@ -961,9 +1051,9 @@ private struct LocalChatSearchScreen: View {
                 Section {
                     TextField("Слово или фраза", text: $query)
                         .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
+                        .literalInput()
                 } footer: {
-                    Text("Поиск на iPhone по сообщениям, загруженным в открытом чате.")
+                    Text("Поиск на \(ClientPlatform.device) по сообщениям, загруженным в открытом чате.")
                 }
                 if !term.isEmpty {
                     if completedQuery != term {
@@ -989,7 +1079,7 @@ private struct LocalChatSearchScreen: View {
                 }
             }
             .navigationTitle("Поиск в чате")
-            .navigationBarTitleDisplayMode(.inline)
+            .inlineTitle()
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
         }
         .task(id: term) {
@@ -1005,40 +1095,6 @@ private struct LocalChatSearchScreen: View {
             matches = account.searchLocal(term, in: chat)
             completedQuery = term
         }
-    }
-}
-
-private struct SwipeToReply: ViewModifier {
-    let enabled: Bool
-    let reply: () -> Void
-    @GestureState private var offset: CGFloat = 0
-
-    func body(content: Content) -> some View {
-        content
-            .offset(x: offset)
-            .overlay(alignment: .trailing) {
-                if offset < -28 {
-                    Image(systemName: "arrowshape.turn.up.left")
-                        .foregroundStyle(.secondary)
-                        .padding(.trailing, 9)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-            }
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 15, coordinateSpace: .global)
-                    .updating($offset) { value, offset, _ in
-                        if isLeftSwipe(value.translation) { offset = max(-58, value.translation.width) }
-                    }
-                    .onEnded { value in
-                        if isLeftSwipe(value.translation), value.translation.width <= -50 { reply() }
-                    },
-                isEnabled: enabled
-            )
-    }
-
-    private func isLeftSwipe(_ translation: CGSize) -> Bool {
-        -translation.width > abs(translation.height) * 1.5
     }
 }
 

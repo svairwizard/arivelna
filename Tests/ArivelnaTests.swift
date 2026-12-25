@@ -1,7 +1,7 @@
 import AVFoundation
 import Foundation
 import XCTest
-import UIKit
+import ImageIO
 @testable import Arivelna
 
 @MainActor
@@ -21,7 +21,12 @@ final class ArivelnaTests: XCTestCase {
         XCTAssertFalse(ActivityPolicy.allows(td("setOption", ["name": "online"])))
 
         var profile = DeviceProfile()
+        #if os(macOS)
+        XCTAssertEqual(profile.model, "Mac")
+        XCTAssertTrue(profile.system.hasPrefix("macOS "))
+        #else
         XCTAssertEqual(profile.parameters["device_model"] as? String, "iPhone 14 Pro Max")
+        #endif
         XCTAssertEqual(profile.parameters["application_version"] as? String, "Arivelna 0.1.0")
         XCTAssertEqual(Set(profile.parameters.keys), ["device_model", "system_version", "application_version", "system_language_code"])
         profile.system = "  "
@@ -124,21 +129,21 @@ final class ArivelnaTests: XCTestCase {
         XCTAssertNil(legacy.reply)
     }
 
-    func testFourIndependentRealTDLibInstances() async throws {
-        try await checkFourClients(rounds: 1)
+    func testIndependentRealTDLibInstances() async throws {
+        try await checkClients(rounds: 1)
     }
 
-    func testFourClientsRemainIndependentBeyondTwoMinutesOffline() async throws {
-        try await checkFourClients(rounds: 14)
+    func testClientsRemainIndependentBeyondTwoMinutesOffline() async throws {
+        try await checkClients(rounds: 14)
     }
 
-    private func checkFourClients(rounds: Int) async throws {
-        XCTAssertEqual(AccountHub.maximumAccounts, 4)
+    private func checkClients(rounds: Int) async throws {
+        let count = 8
         let transport = TDTransport.shared
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         _ = try LocalVault.protectedDirectory(root)
         var closed = Set<Int32>()
-        let clients = (0..<4).map { _ in
+        let clients = (0..<count).map { _ in
             transport.connect {
                 if $0.object("authorization_state").type == "authorizationStateClosed",
                    let client = Int32(exactly: $0.int("@client_id")) { closed.insert(client) }
@@ -148,7 +153,7 @@ final class ArivelnaTests: XCTestCase {
             for client in clients where !closed.contains(client) { transport.post(client, td("close")) }
             if closed.count == clients.count { try? FileManager.default.removeItem(at: root) }
         }
-        XCTAssertEqual(Set(clients).count, 4)
+        XCTAssertEqual(Set(clients).count, count)
         for (index, client) in clients.enumerated() {
             let state = try await transport.ask(client, td("getAuthorizationState"))
             XCTAssertEqual(state.type, "authorizationStateWaitTdlibParameters")
@@ -422,13 +427,7 @@ final class ArivelnaTests: XCTestCase {
     func testAvatarAndStoryReturnPixelsOnlyFromTaggedJPEG() async throws {
         let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let image = UIGraphicsImageRenderer(size: CGSize(width: 320, height: 240), format: format).image { context in
-            UIColor.gray.setFill()
-            context.fill(CGRect(x: 0, y: 0, width: 320, height: 240))
-        }
-        let jpeg = try XCTUnwrap(image.jpegData(compressionQuality: 0.8))
+        let jpeg = try TestImage.jpeg(width: 320, height: 240)
         let tag = Data("private comment".utf8)
         var input = Data([0xFF, 0xD8])
         for marker: UInt8 in [0xE1, 0xE2, 0xED, 0xFE] {
@@ -488,8 +487,10 @@ final class ArivelnaTests: XCTestCase {
         let next = AVPlayer()
         defer { sound.release(first); sound.release(next) }
         await sound.configure(first, muted: false)
+        #if os(iOS)
         XCTAssertEqual(AVAudioSession.sharedInstance().category, .playback)
         XCTAssertEqual(AVAudioSession.sharedInstance().mode, .moviePlayback)
+        #endif
         XCTAssertFalse(sound.unavailable)
         XCTAssertFalse(first.isMuted)
         XCTAssertEqual(first.volume, 1)

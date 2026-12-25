@@ -3,7 +3,7 @@ import SwiftUI
 enum AppTheme: String, Codable, CaseIterable {
     case system, light, dark
     var title: String {
-        switch self { case .system: "Как в iOS"; case .light: "Светлая"; case .dark: "Тёмная" }
+        switch self { case .system: "Как в \(ClientPlatform.system)"; case .light: "Светлая"; case .dark: "Тёмная" }
     }
     var scheme: ColorScheme? {
         switch self { case .system: nil; case .light: .light; case .dark: .dark }
@@ -61,7 +61,7 @@ enum ActionIssue: LocalizedError {
         case .invalidHandle: "Введите от 5 до 32 латинских букв, цифр или подчёркиваний. Начните с буквы."
         case .longBio: "Сократите текст «О себе» и уберите переносы строк."
         case .missingMessage: "Сообщение изменилось или уже удалено. Обновите переписку."
-        case .localCleanup: "Telegram выполнил действие. Часть локальных данных осталась на iPhone. Проверьте локальную историю и черновики."
+        case .localCleanup: "Telegram выполнил действие. Часть локальных данных осталась на \(ClientPlatform.device). Проверьте локальную историю и черновики."
         case .incompleteProfile: "Часть изменений сохранена. Проверьте профиль и повторите оставшиеся изменения."
         case .noEdit: "Изменить это сообщение уже нельзя."
         }
@@ -311,12 +311,12 @@ struct ChatSettingsScreen: View {
             Section {
                 LabeledContent("Закреплённые чаты", value: account.preferences.pins.count.formatted())
             } footer: {
-                Text("Проведите вправо по чату, чтобы закрепить его. Порядок и настройки действуют для этого аккаунта на этом iPhone.")
+                Text("Закрепить чат можно в его контекстном меню. Порядок и настройки действуют для этого аккаунта на этом \(ClientPlatform.device).")
             }
         }
         .tint(Color.accentColor)
         .navigationTitle("Чаты и оформление")
-        .navigationBarTitleDisplayMode(.inline)
+        .inlineTitle()
         .alert("Настройки", isPresented: isPresent($error)) { Button("OK") {} } message: { Text(error ?? "") }
     }
 }
@@ -348,7 +348,10 @@ struct EditProfileScreen: View {
                     HStack {
                         Text("@").foregroundStyle(.secondary)
                         TextField("Имя пользователя", text: $form.handle)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.asciiCapable)
+                            .literalInput().autocorrectionDisabled()
+                            #if os(iOS)
+                            .keyboardType(.asciiCapable)
+                            #endif
                     }
                 } footer: { Text("Это публичное имя. Чтобы убрать его, оставьте поле пустым.") }
                 Section {
@@ -362,7 +365,7 @@ struct EditProfileScreen: View {
             .autocorrectionDisabled()
             .disabled(busy)
             .navigationTitle("Изменить профиль")
-            .navigationBarTitleDisplayMode(.inline)
+            .inlineTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() }.disabled(busy) }
                 ToolbarItem(placement: .confirmationAction) {
@@ -421,7 +424,7 @@ struct EditMessageScreen: View {
                 if let error { Text(error).font(.footnote) }
             }
             .disabled(saving)
-            .navigationTitle("Изменить сообщение").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("Изменить сообщение").inlineTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() }.disabled(saving) }
                 ToolbarItem(placement: .confirmationAction) {
@@ -499,7 +502,7 @@ struct RemovalPrompt: ViewModifier {
                 Button("Отмена", role: .cancel) {}
             } message: { plan in
                 if plan.target == .leave {
-                    Text("Для возвращения может потребоваться приглашение. Сохранённая локальная история останется на iPhone.")
+                    Text("Для возвращения может потребоваться приглашение. Сохранённая локальная история останется на \(ClientPlatform.device).")
                 } else {
                     Text("Локальные копии и предыдущие версии удалённых сообщений тоже будут стёрты. Отменить действие нельзя.")
                 }

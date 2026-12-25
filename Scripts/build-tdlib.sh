@@ -50,7 +50,9 @@ if [[ ${#platforms[@]} -eq 0 ]]; then
 fi
 
 for platform in "${platforms[@]}"; do
+    system=iOS
     case "$platform" in
+        macosx) system=Darwin; openssl_target=darwin64-arm64-cc; min_version=-mmacosx-version-min=27.0 ;;
         iphoneos) openssl_target=ios64-xcrun; min_version=-miphoneos-version-min=27.0 ;;
         iphonesimulator) openssl_target=iossimulator-arm64-xcrun; min_version=-mios-simulator-version-min=27.0 ;;
         *) printf 'Unsupported SDK %s\n' "$platform" >&2; exit 1 ;;
@@ -71,10 +73,12 @@ for platform in "${platforms[@]}"; do
     cp -R "$openssl_dir/$source_name/include/openssl" "$openssl_headers/"
     cp -R "$openssl_build/include/openssl" "$openssl_headers/"
     td_build="$workspace/td-$platform"
+    # Keep local paths out of TDLib assertion strings in distributed builds.
+    release_flags="-Os -DNDEBUG -ffile-prefix-map=\"$td\"=tdlib"
     "$cmake" -S "$td" -B "$td_build" \
-        -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$sdk" -DCMAKE_OSX_ARCHITECTURES=arm64 \
+        -DCMAKE_SYSTEM_NAME="$system" -DCMAKE_OSX_SYSROOT="$sdk" -DCMAKE_OSX_ARCHITECTURES=arm64 \
         -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_CXX_FLAGS_RELEASE="-Os -DNDEBUG" -DCMAKE_C_FLAGS_RELEASE="-Os -DNDEBUG" \
+        -DCMAKE_CXX_FLAGS_RELEASE="$release_flags" -DCMAKE_C_FLAGS_RELEASE="$release_flags" \
         -DOPENSSL_FOUND=ON -DOPENSSL_CRYPTO_LIBRARY="$openssl_build/libcrypto.a" \
         -DOPENSSL_SSL_LIBRARY="$openssl_build/libssl.a" \
         -DOPENSSL_INCLUDE_DIR="$openssl_headers" \

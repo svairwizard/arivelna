@@ -1,5 +1,6 @@
 import SwiftUI
 
+#if os(iOS)
 @main
 struct ArivelnaApp: App {
     @State private var hub = AccountHub()
@@ -72,25 +73,25 @@ struct HomeScreen: View {
                             ContentUnavailableView {
                                 Label("Добавьте аккаунт", systemImage: "person.crop.circle.badge.plus")
                             } description: {
-                                Text("Войдите по номеру телефона. Доступно четыре аккаунта.")
+                                Text("Войдите по номеру телефона. Можно добавить сколько угодно аккаунтов.")
                             } actions: {
                                 Button("Добавить аккаунт") { addAccount = true }.buttonStyle(.borderedProminent)
                             }
                         }
                     }
                     .navigationTitle("Arivelna")
-                    .navigationBarTitleDisplayMode(.inline)
+                    .inlineTitle()
                     .toolbar {
                         if hub.credentialsConfigured {
                             ToolbarItem(placement: .topBarLeading) {
                                 AccountSwitcher(hub: hub) { addAccount = true }
                             }
                         }
-                        ToolbarItem(placement: .topBarTrailing) {
+                        ToolbarItem(placement: .primaryAction) {
                             Button("Подключение", systemImage: "shield") { network = true }
                         }
                         if hub.credentialsConfigured {
-                            ToolbarItem(placement: .topBarTrailing) {
+                            ToolbarItem(placement: .primaryAction) {
                                 Button("Настройки", systemImage: "gearshape") { openPreferences = true }
                             }
                         }
@@ -98,15 +99,15 @@ struct HomeScreen: View {
                 }
             }
         }
-        .sheet(isPresented: $addAccount) {
+        .clientSheet(isPresented: $addAccount) {
             DeviceProfileSheet(profile: DeviceProfile(), title: "Новый аккаунт", action: "Продолжить") {
                 try hub.add(device: $0)
             }
         }
-        .sheet(isPresented: $openPreferences) {
+        .clientSheet(isPresented: $openPreferences) {
             SettingsScreen(hub: hub, account: hub.selected, showsDone: true)
         }
-        .sheet(isPresented: $network) { ProxyScreen(hub: hub) }
+        .clientSheet(isPresented: $network) { ProxyScreen(hub: hub) }
     }
 }
 
@@ -145,7 +146,7 @@ private struct AccountTabs: View {
             NavigationStack {
                 MyProfileScreen(account: account)
                     .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
+                        ToolbarItem(placement: .primaryAction) {
                             AccountSwitcher(hub: hub, addAccount: addAccount)
                         }
                     }
@@ -182,14 +183,15 @@ private struct AccountSwitcher: View {
                 }
             }
             Button("Добавить аккаунт", systemImage: "person.badge.plus", action: addAccount)
-                .disabled(hub.accounts.count >= AccountHub.maximumAccounts)
         } label: {
             Label("Аккаунты", systemImage: "person.crop.circle")
         }
     }
 }
 
-private struct APISetupScreen: View {
+#endif
+
+struct APISetupScreen: View {
     var hub: AccountHub
     @State private var apiID = ""
     @State private var apiHash = ""
@@ -198,14 +200,17 @@ private struct APISetupScreen: View {
     var body: some View {
         Form {
             Section {
-                TextField("API ID", text: $apiID).keyboardType(.numberPad)
+                TextField("API ID", text: $apiID)
+                #if os(iOS)
+                .keyboardType(.numberPad)
+                #endif
                 SecureField("API hash", text: $apiHash)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .literalInput().autocorrectionDisabled()
                 Text(verbatim: "Получить ключи можно на my.telegram.org/apps").font(.footnote).foregroundStyle(.secondary)
             } header: {
                 Text("Приложение Telegram")
             } footer: {
-                Text("Введите ключи приложения один раз. Они хранятся в связке ключей iPhone.")
+                Text("Введите ключи приложения один раз. Они хранятся в связке ключей \(ClientPlatform.device).")
             }
             Section {
                 Button("Сохранить") {
@@ -248,10 +253,10 @@ struct DeviceProfileSheet: View {
                 }
                 if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
             }
-            .textInputAutocapitalization(.never)
+            .literalInput()
             .autocorrectionDisabled()
             .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
+            .inlineTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -265,7 +270,7 @@ struct DeviceProfileSheet: View {
     }
 }
 
-private struct LoginScreen: View {
+struct LoginScreen: View {
     var account: TelegramAccount
     @State private var input = ""
     @State private var busy = false
@@ -284,22 +289,34 @@ private struct LoginScreen: View {
                         if let code = info.code { LabeledContent("Ответ Telegram", value: code) }
                         else { Text("Telegram не передал точную причину отключения клиенту.").font(.footnote) }
                         if info.unconfirmed == true { Text("При последней проверке сессия ожидала подтверждения.") }
-                        if info.platformMismatch == true { Text("При последней проверке Telegram указал Android для iPhone. Проверьте настройки приложения на my.telegram.org.") }
+                        if info.platformMismatch == true { Text("При последней проверке Telegram указал Android для \(ClientPlatform.device). Проверьте настройки приложения на my.telegram.org.") }
                     }
                     Text("Проверьте раздел «Устройства» в официальном Telegram. Если отключение было ошибочным, сообщите об этом через уведомление Telegram или обратитесь в поддержку.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Text(verbatim: "telegram.org/support").font(.footnote).foregroundStyle(.secondary)
                 case "authorizationStateWaitPhoneNumber":
-                    TextField("+", text: $input).keyboardType(.phonePad).textContentType(.telephoneNumber)
+                    TextField("+", text: $input)
+                    #if os(iOS)
+                    .keyboardType(.phonePad)
+                    #endif
+                    .textContentType(.telephoneNumber)
                         .accessibilityLabel("Номер телефона с кодом страны")
                 case "authorizationStateWaitCode", "authorizationStateWaitEmailCode":
-                    TextField("Код", text: $input).keyboardType(.numberPad).textContentType(.oneTimeCode)
+                    TextField("Код", text: $input)
+                    #if os(iOS)
+                    .keyboardType(.numberPad)
+                    #endif
+                    .textContentType(.oneTimeCode)
                 case "authorizationStateWaitPassword":
                     SecureField("Пароль 2FA", text: $input)
                     if !account.authorizationDetail.isEmpty { Text(account.authorizationDetail).font(.footnote).foregroundStyle(.secondary) }
                 case "authorizationStateWaitEmailAddress":
-                    TextField("Электронная почта", text: $input).keyboardType(.emailAddress).textContentType(.emailAddress)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    TextField("Электронная почта", text: $input)
+                    #if os(iOS)
+                    .keyboardType(.emailAddress)
+                    #endif
+                    .textContentType(.emailAddress)
+                        .literalInput().autocorrectionDisabled()
                 case "authorizationStateWaitOtherDeviceConfirmation":
                     Text("Подтвердите вход в Telegram на другом устройстве.")
                 case "authorizationStateWaitPremiumPurchase":
@@ -360,7 +377,7 @@ private struct LoginScreen: View {
     }
 }
 
-private struct SettingsScreen: View {
+struct SettingsScreen: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable var hub: AccountHub
     let account: TelegramAccount?
@@ -418,7 +435,7 @@ private struct SettingsScreen: View {
                     } header: {
                         Text("Локальная история")
                     } footer: {
-                        Text("Копии хранятся на этом iPhone. Срок считается от даты сообщения. Секретные чаты, автоудаление и временные сообщения исключены. Отключение останавливает сохранение новых копий.")
+                        Text("Копии хранятся на этом \(ClientPlatform.device). Срок считается от даты сообщения. Секретные чаты, автоудаление и временные сообщения исключены. Отключение останавливает сохранение новых копий.")
                     }
                     Section("Аккаунт") {
                         Button {
@@ -447,26 +464,26 @@ private struct SettingsScreen: View {
                 if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
             }
             .navigationTitle("Настройки")
-            .navigationBarTitleDisplayMode(.inline)
+            .inlineTitle()
             .toolbar {
                 if showsDone {
                     ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } }
                 }
             }
-            .sheet(isPresented: $profile) {
+            .clientSheet(isPresented: $profile) {
                 if let account {
                     DeviceProfileSheet(profile: account.settings.device, title: "Профиль устройства", action: "Сохранить") {
                         try account.changeDevice($0)
                     }
                 }
             }
-            .sheet(isPresented: $proxy) { ProxyScreen(hub: hub) }
+            .clientSheet(isPresented: $proxy) { ProxyScreen(hub: hub) }
             .confirmationDialog("Удалить локальную историю этого аккаунта?", isPresented: $eraseArchive, titleVisibility: .visible) {
                 Button("Удалить историю", role: .destructive) {
                     perform { try account?.history.clear() }
                 }
             }
-            .confirmationDialog(account?.sessionEnded == true ? "Удалить данные этого аккаунта с iPhone?" : "Завершить сессию и удалить данные аккаунта с этого iPhone?", isPresented: $logout, titleVisibility: .visible) {
+            .confirmationDialog(account?.sessionEnded == true ? "Удалить данные этого аккаунта с \(ClientPlatform.device)?" : "Завершить сессию и удалить данные аккаунта с этого \(ClientPlatform.device)?", isPresented: $logout, titleVisibility: .visible) {
                 Button(account?.sessionEnded == true ? "Удалить данные" : "Выйти", role: .destructive) {
                     Task {
                         do {

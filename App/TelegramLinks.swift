@@ -182,6 +182,9 @@ private struct TelegramNavigation: ViewModifier {
     let prepare: () -> Void
     @State private var pending: TelegramLink?
     @State private var warning: String?
+    #if os(macOS)
+    @Environment(\.macDestination) private var macDestination
+    #endif
     @State private var destination: TelegramDestination?
     @State private var error: String?
 
@@ -204,6 +207,12 @@ private struct TelegramNavigation: ViewModifier {
                     let result = try await account.resolve(pending)
                     try Task.checkCancellation()
                     guard account.isReady else { return }
+                    #if os(macOS)
+                    if let macDestination, case .chat = result {
+                        macDestination.wrappedValue = result
+                        return
+                    }
+                    #endif
                     destination = result
                 } catch {
                     if !Task.isCancelled { self.error = error.localizedDescription }

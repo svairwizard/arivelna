@@ -6,3 +6,6 @@ SWIFT_OBJC_BRIDGING_HEADER =
 BUNDLE_LOADER = $(TEST_HOST)
 TEST_HOST = $(BUILT_PRODUCTS_DIR)/Arivelna.app/Arivelna
 OTHER_LDFLAGS =
+PRODUCT_BUNDLE_IDENTIFIER[sdk=macosx*] = local.arivelna.mac.tests
+TEST_HOST[sdk=macosx*] = $(BUILT_PRODUCTS_DIR)/Arivelna.app/Contents/MacOS/Arivelna
+INFOPLIST_FILE[sdk=macosx*] =

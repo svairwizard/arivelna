@@ -220,7 +220,7 @@ struct ReactionPicker: View {
                 .padding()
             }
             .navigationTitle("Реакции")
-            .navigationBarTitleDisplayMode(.inline)
+            .inlineTitle()
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
             .task {
                 defer { loading = false }

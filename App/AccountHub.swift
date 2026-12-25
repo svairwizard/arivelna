@@ -4,9 +4,7 @@ import Observation
 
 @Observable @MainActor
 final class AccountHub {
-    static let maximumAccounts = 4
-
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private var root: URL?
     private(set) var credentialsConfigured = false
     private(set) var accounts: [TelegramAccount] = []
@@ -24,8 +22,9 @@ final class AccountHub {
         }
     }
 
-    init() {
-        syncAll = UserDefaults.standard.object(forKey: "foregroundSyncAll") as? Bool ?? true
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        syncAll = defaults.object(forKey: "foregroundSyncAll") as? Bool ?? true
         selectedID = defaults.string(forKey: "account.selected").flatMap(UUID.init(uuidString:))
         do {
             root = try LocalVault.root()
@@ -70,7 +69,11 @@ final class AccountHub {
             updateConnections()
         } catch let failure as LAError {
             if failure.code != .userCancel && failure.code != .appCancel && failure.code != .systemCancel {
+                #if os(macOS)
+                error = "Разблокируйте Arivelna с помощью Touch ID или пароля Mac."
+                #else
                 error = "Разблокируйте Arivelna с помощью Face ID или кода iPhone."
+                #endif
             }
         } catch {
             self.error = error.localizedDescription
@@ -92,7 +95,7 @@ final class AccountHub {
     }
 
     func add(device: DeviceProfile) throws {
-        guard unlocked, accountIDs.count < Self.maximumAccounts, let root,
+        guard unlocked, let root,
               let credentials = try LocalVault.get(TelegramCredentials.self, name: "telegram.api") else {
             throw SetupError.noSlot
         }
@@ -147,6 +150,7 @@ final class AccountHub {
         guard let root, let credentials = try LocalVault.get(TelegramCredentials.self, name: "telegram.api") else {
             throw SetupError.invalidCredentials
         }
+        credentialsConfigured = true
         accounts = try accountIDs.map { try makeAccount($0, credentials, root) }
         if selected == nil, let first = accounts.first { select(first.id) }
     }
@@ -158,6 +162,10 @@ final class AccountHub {
     }
 
     private func erase(_ id: UUID) {
+        if let account = accounts.first(where: { $0.id == id }) {
+            account.drafts.flush()
+            account.history.closeForErasure()
+        }
         do {
             try LocalVault.remove(keyName(id))
             try LocalVault.remove(settingsName(id))
@@ -177,7 +185,9 @@ final class AccountHub {
 
     private func updateConnections() {
         for account in accounts {
-            account.setForeground(networkSettingsAvailable && unlocked && foreground && (syncAll || account.id == selectedID))
+            let included = syncAll || account.id == selectedID
+            account.setForeground(networkSettingsAvailable && unlocked && foreground && included)
+            if !included { account.releaseInactiveSession() }
         }
     }
 

@@ -4,8 +4,16 @@ import Observation
 import Security
 
 struct DeviceProfile: Codable, Equatable {
+    #if os(macOS)
+    var model = "Mac"
+    var system: String = {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        return "macOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+    }()
+    #else
     var model = "iPhone 14 Pro Max"
     var system = "iOS 26.6"
+    #endif
     var client = "Arivelna 0.1.0"
     var language = "ru"
 
@@ -155,7 +163,11 @@ enum VaultError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .keychain:
+            #if os(macOS)
+            "Не удалось открыть связку ключей. Проверьте доступ Arivelna в приложении «Связка ключей»."
+            #else
             "Хранилище ключей недоступно. Для входа нужен включённый код-пароль iPhone."
+            #endif
         case .invalidKey, .storage:
             "Не удалось открыть защищённое хранилище."
         }
@@ -163,6 +175,19 @@ enum VaultError: LocalizedError {
 }
 
 enum LocalVault {
+    static let service: String = {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil || NSClassFromString("XCTestCase") != nil {
+            return "local.arivelna.tests." + UUID().uuidString
+        }
+        #endif
+        #if os(macOS)
+        return "local.arivelna.mac.vault"
+        #else
+        return "local.quietgram.vault"
+        #endif
+    }()
+
     static func get<T: Decodable>(_ type: T.Type, name: String) throws -> T? {
         guard let data = try read(name) else { return nil }
         return try JSONDecoder().decode(type, from: data)
@@ -182,12 +207,18 @@ enum LocalVault {
     }
 
     private static func query(_ name: String) -> [String: Any] {
+        #if os(macOS)
+        // Use the local login keychain for a locally signed desktop build.
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service, kSecAttrAccount as String: name]
+        #else
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "local.quietgram.vault",
+            kSecAttrService as String: service,
             kSecAttrAccount as String: name,
             kSecAttrSynchronizable as String: false
         ]
+        #endif
     }
 
     private static func read(_ name: String) throws -> Data? {
@@ -204,10 +235,14 @@ enum LocalVault {
 
     private static func write(_ data: Data, name: String) throws {
         let key = query(name)
+        #if os(macOS)
+        let values = [kSecValueData as String: data] as [String: Any]
+        #else
         let values = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly
         ] as [String: Any]
+        #endif
         let update = SecItemUpdate(key as CFDictionary, values as CFDictionary)
         if update == errSecSuccess { return }
         guard update == errSecItemNotFound else { throw VaultError.keychain(update) }
@@ -223,16 +258,38 @@ enum LocalVault {
     }
 
     static func root() throws -> URL {
+        #if DEBUG
+        if service.hasPrefix("local.arivelna.tests.") {
+            return try protectedDirectory(FileManager.default.temporaryDirectory.appending(path: service))
+        }
+        #endif
         let base = try FileManager.default.url(
             for: .applicationSupportDirectory, in: .userDomainMask,
             appropriateFor: nil, create: true
         )
-        return try protectedDirectory(base.appending(path: "QuietGram", directoryHint: .isDirectory))
+        #if os(macOS)
+        let name = "Arivelna"
+        #else
+        let name = "QuietGram"
+        #endif
+        return try protectedDirectory(base.appending(path: name, directoryHint: .isDirectory))
     }
 
+    #if os(macOS)
+    static var fileAttributes: [FileAttributeKey: Any] { [.posixPermissions: 0o600] }
+    static let writeOptions: Data.WritingOptions = .atomic
+    #else
+    static var fileAttributes: [FileAttributeKey: Any] { [.protectionKey: FileProtectionType.complete] }
+    static let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtection]
+    #endif
+
     static func protectedDirectory(_ directory: URL) throws -> URL {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-            attributes: [.protectionKey: FileProtectionType.complete])
+        #if os(macOS)
+        let attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        #else
+        let attributes = fileAttributes
+        #endif
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: attributes)
         var directory = directory
         var resources = URLResourceValues()
         resources.isExcludedFromBackup = true
@@ -244,7 +301,7 @@ enum LocalVault {
         let raw = try JSONEncoder().encode(value)
         let sealed = try AES.GCM.seal(raw, using: SymmetricKey(data: key))
         guard let combined = sealed.combined else { throw VaultError.storage }
-        try combined.write(to: file, options: [.atomic, .completeFileProtection])
+        try combined.write(to: file, options: LocalVault.writeOptions)
     }
 
     static func openSealed<T: Decodable>(_ type: T.Type, in file: URL, key: Data) throws -> T {

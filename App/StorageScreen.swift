@@ -94,12 +94,12 @@ struct StorageScreen: View {
                     refresh += 1
                 }
             } header: { Text("Оперативная память") } footer: {
-                Text("Расход измеряется для всего приложения в момент обновления. Указанный размер кэша относится к миниатюрам этого аккаунта. При нехватке памяти iOS может очистить кэш раньше.")
+                Text("Расход измеряется для всего приложения в момент обновления. Указанный размер кэша относится к миниатюрам этого аккаунта. При нехватке памяти \(ClientPlatform.system) может очистить кэш раньше.")
             }
         }
         .tint(.primary)
         .navigationTitle("Память и данные")
-        .navigationBarTitleDisplayMode(.inline)
+        .inlineTitle()
         .task(id: refresh) {
             memory = StorageMeasurement.footprint()
             let size = await StorageMeasurement.occupied(account.storageDirectory)

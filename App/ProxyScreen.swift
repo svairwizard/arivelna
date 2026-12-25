@@ -25,8 +25,14 @@ struct ProxyScreen: View {
                     Text("В режиме «Только через прокси» Arivelna использует выбранный сервер для всех аккаунтов, в том числе при входе. Если прокси недоступен, приложение останется без связи.")
                 }
                 Section {
-                    TextField("Адрес сервера", text: $server).keyboardType(.URL)
-                    TextField("Порт", text: $port).keyboardType(.numberPad)
+                    TextField("Адрес сервера", text: $server)
+                    #if os(iOS)
+                    .keyboardType(.URL)
+                    #endif
+                    TextField("Порт", text: $port)
+                    #if os(iOS)
+                    .keyboardType(.numberPad)
+                    #endif
                     SecureField("Секрет MTProto", text: $secret)
                     Button(hub.proxy == nil ? "Включить прокси" : "Обновить прокси") {
                         guard let proxy = MTProtoProxy(server: server, port: port, secret: secret) else {
@@ -57,9 +63,9 @@ struct ProxyScreen: View {
                 }
             }
             .autocorrectionDisabled()
-            .textInputAutocapitalization(.never)
+            .literalInput()
             .navigationTitle("Подключение")
-            .navigationBarTitleDisplayMode(.inline)
+            .inlineTitle()
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
             .task {
                 if let proxy = hub.proxy {

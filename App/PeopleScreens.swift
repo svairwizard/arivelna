@@ -62,11 +62,13 @@ struct ContactsScreen: View {
                 }
             }
         }
+        #if os(iOS)
         .listStyle(.insetGrouped)
+        #endif
         .navigationTitle(onChoose == nil ? "Контакты" : "Новое сообщение")
-        .navigationBarTitleDisplayMode(.inline)
+        .inlineTitle()
         .searchable(text: $search, prompt: "Имя или @username")
-        .autocorrectionDisabled().textInputAutocapitalization(.never)
+        .autocorrectionDisabled().literalInput()
         .navigationDestination(item: $openedChat) { ChatScreen(account: account, initialChat: $0) }
         .task { await load(refresh: false) }
         .refreshable { await load(refresh: true) }
@@ -167,18 +169,18 @@ struct MyProfileScreen: View {
         }
         .navigationTitle("Мой профиль")
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItem(placement: .navigation) {
                 Button("Изменить") { editingProfile = true }
                     .disabled(!account.profileLoaded || account.me == nil)
             }
         }
-        .sheet(isPresented: $editingProfile) {
+        .clientSheet(isPresented: $editingProfile) {
             if let user = account.me {
                 EditProfileScreen(account: account, original: ProfileForm(user: user, bio: account.bio))
                     .presentationDetents([.large])
             }
         }
-        .navigationBarTitleDisplayMode(.inline)
+        .inlineTitle()
         .telegramNavigation(account: account)
         .navigationDestination(item: $saved) { ChatScreen(account: account, initialChat: $0) }
         .task { await run { try await account.refreshProfile() } }
@@ -297,7 +299,7 @@ struct InterlocutorProfileScreen: View {
                             }
                         }
                         if nextAudio > 0 {
-                            Button("Ещё музыка") { Task { await loadMusic() } }.disabled(loadingMusic)
+                            PageBoundary(cursor: nextAudio, loading: loadingMusic) { await loadMusic() }
                         }
                     }
                 }
@@ -315,18 +317,19 @@ struct InterlocutorProfileScreen: View {
                                 }
                             }
                         }
-                        if loadingGift { ProgressView() }
+                        if !nextGift.isEmpty {
+                            PageBoundary(cursor: nextGift, loading: loadingGift) { await loadGifts() }
+                        } else if loadingGift { ProgressView() }
                         if let giftError { Text(giftError).foregroundStyle(.secondary) }
-                        if !nextGift.isEmpty { Button("Ещё подарки") { Task { await loadGifts() } }.disabled(loadingGift) }
                     }
                 }
                 if let profileError { Text(profileError).foregroundStyle(.secondary) }
                 else if details == nil { ProgressView().frame(maxWidth: .infinity) }
             }
             .navigationTitle("Профиль")
-            .navigationBarTitleDisplayMode(.inline)
+            .inlineTitle()
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
-            .sheet(item: $stories) { StoryViewer(account: account, source: $0) }
+            .clientSheet(item: $stories) { StoryViewer(account: account, source: $0) }
             .task(id: loadingStories) {
                 guard loadingStories else { return }
                 defer { loadingStories = false }
@@ -351,10 +354,10 @@ struct InterlocutorProfileScreen: View {
                 } catch { profileError = error.localizedDescription }
             }
             .task(id: details?.gifts) {
-                if (details?.gifts ?? 0) > 0 { await loadGifts() }
+                if gifts.isEmpty && (details?.gifts ?? 0) > 0 { await loadGifts() }
             }
             .task(id: details?.primaryAudio) {
-                if details?.primaryAudio != nil { await loadMusic() }
+                if music.isEmpty && details?.primaryAudio != nil { await loadMusic() }
             }
         }
     }
@@ -367,7 +370,7 @@ struct InterlocutorProfileScreen: View {
             let (page, cursor) = try await account.profileGifts(for: userID, after: nextGift)
             try Task.checkCancellation()
             gifts.append(contentsOf: page)
-            nextGift = cursor == nextGift ? "" : cursor
+            nextGift = page.isEmpty || cursor == nextGift ? "" : cursor
             giftError = nil
         } catch is CancellationError {
         } catch { giftError = error.localizedDescription }
@@ -420,6 +423,6 @@ private struct GiftDetailsScreen: View {
             }
         }
         .navigationTitle(gift.title)
-        .navigationBarTitleDisplayMode(.inline)
+        .inlineTitle()
     }
 }

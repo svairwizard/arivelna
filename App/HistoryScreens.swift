@@ -1,16 +1,40 @@
 import SwiftUI
 
+/// Only decode the next batch during scrolling. A local change invalidates SQL offsets.
+struct HistoryWindow {
+    private static let size = 50
+    private(set) var records: [HistoryRecord] = []
+    private(set) var hasMore = false
+    private var revision: UInt64?
+
+    @MainActor mutating func reload(_ history: LocalHistory, chatID: Int64?, changesOnly: Bool) {
+        let limit = max(Self.size, records.count)
+        let rows = history.items(in: chatID, changesOnly: changesOnly, limit: limit + 1)
+        records = Array(rows.prefix(limit))
+        hasMore = rows.count > limit
+        revision = history.revision
+    }
+
+    @MainActor mutating func append(_ history: LocalHistory, chatID: Int64?, changesOnly: Bool) {
+        if revision != history.revision { reload(history, chatID: chatID, changesOnly: changesOnly) }
+        guard hasMore else { return }
+        let rows = history.items(in: chatID, changesOnly: changesOnly, limit: Self.size + 1, offset: records.count)
+        records.append(contentsOf: rows.prefix(Self.size))
+        hasMore = rows.count > Self.size
+    }
+}
+
 struct HistoryScreen: View {
     @Environment(\.dismiss) private var dismiss
     let account: TelegramAccount
     var chatID: Int64?
-    @State private var page = 0
+    @State private var window = HistoryWindow()
     @State private var changesOnly = false
     @State private var confirmClear = false
     @State private var error: String?
 
     var body: some View {
-        let records = account.history.items(in: chatID, changesOnly: changesOnly, limit: 51, offset: page * 50)
+        let records = window.records
         let chat = chatID.flatMap { account.chats[$0] }
         NavigationStack {
             List {
@@ -37,9 +61,11 @@ struct HistoryScreen: View {
                     }
                 }
                 Toggle("Только удаления и правки", isOn: $changesOnly)
-                    .onChange(of: changesOnly) { page = 0 }
-                if page > 0 { Button("К новым записям") { page -= 1 } }
-                ForEach(records.prefix(50), id: \.message) { record in
+                    .onChange(of: changesOnly) { _, _ in
+                        window = HistoryWindow()
+                        window.reload(account.history, chatID: chatID, changesOnly: changesOnly)
+                    }
+                ForEach(records, id: \.message) { record in
                     NavigationLink {
                         HistoryRecordScreen(account: account, record: record)
                     } label: {
@@ -55,7 +81,11 @@ struct HistoryScreen: View {
                         }
                     }
                 }
-                if records.count > 50 { Button("К более ранним записям") { page += 1 } }
+                if window.hasMore {
+                    PageBoundary(cursor: records.count) {
+                        window.append(account.history, chatID: chatID, changesOnly: changesOnly)
+                    }
+                }
                 if records.isEmpty {
                     Text("Подходящих записей пока нет.")
                         .foregroundStyle(.secondary)
@@ -68,14 +98,17 @@ struct HistoryScreen: View {
                 }
             }
             .navigationTitle("Локальная история")
-            .navigationBarTitleDisplayMode(.inline)
+            .inlineTitle()
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
             .task { account.history.flushPending(); account.history.pruneExpired() }
+            .onChange(of: account.history.revision, initial: true) { _, _ in
+                window.reload(account.history, chatID: chatID, changesOnly: changesOnly)
+            }
             .confirmationDialog("Удалить сохранённые копии?", isPresented: $confirmClear, titleVisibility: .visible) {
-                Button("Удалить копии", role: .destructive) { perform { try account.history.clear(chat: chatID); page = 0 } }
+                Button("Удалить копии", role: .destructive) { perform { try account.history.clear(chat: chatID) } }
                 Button("Отмена", role: .cancel) {}
             } message: {
-                Text(chatID == nil ? "Очистится локальный архив этого аккаунта на iPhone." : "Очистится локальный архив этого чата на iPhone.")
+                Text(chatID == nil ? "Очистится локальный архив этого аккаунта на \(ClientPlatform.device)." : "Очистится локальный архив этого чата на \(ClientPlatform.device).")
             }
             .alert("Локальная история", isPresented: isPresent($error)) {
                 Button("ОК", role: .cancel) {}
@@ -115,9 +148,9 @@ private struct HistoryRecordScreen: View {
             }
         }
         .navigationTitle(record.chatTitle)
-        .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showMedia) { MediaViewer(account: account, source: .stored(record)) }
-        .sheet(isPresented: $copy) { CopyScreen(account: account, message: record.message) }
+        .inlineTitle()
+        .clientSheet(isPresented: $showMedia) { MediaViewer(account: account, source: .stored(record)) }
+        .clientSheet(isPresented: $copy) { CopyScreen(account: account, message: record.message) }
     }
 }
 
@@ -147,7 +180,7 @@ struct CopyScreen: View {
             .searchable(text: $search, prompt: "Чат получателя")
             .disabled(sending)
             .navigationTitle("Отправить копию")
-            .navigationBarTitleDisplayMode(.inline)
+            .inlineTitle()
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() }.disabled(sending) } }
             .confirmationDialog("Отправить копию в «\(destination?.title ?? "")»?", isPresented: $confirmDestination, titleVisibility: .visible) {
                 Button("Отправить") {

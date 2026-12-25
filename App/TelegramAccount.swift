@@ -77,9 +77,9 @@ final class TelegramAccount: Identifiable {
     private(set) var error: String?
     private(set) var isConnectedForUI = false
     private(set) var transportReady = false
-    private var didLoadChats = false
+    private(set) var mainPages = ChatListPager()
     private var didCleanMedia = false
-    private var didLoadArchive = false
+    private(set) var archivePages = ChatListPager()
     private var didLoadContacts = false
     private var closeInProgress = false
     private var eraseOnClose = false
@@ -203,6 +203,14 @@ final class TelegramAccount: Identifiable {
             drafts.flush()
         }
         updateProxyStatusTimer()
+    }
+
+    // In selected-only mode, release TDLib's caches and open files as well as stopping traffic.
+    // A quick switch back during close is handled by authorizationStateClosed.
+    func releaseInactiveSession() {
+        guard !isConnectedForUI, client != nil, !closeInProgress, !eraseOnClose, isReady else { return }
+        isRestarting = true
+        close()
     }
 
     func changeDevice(_ device: DeviceProfile) throws {
@@ -400,26 +408,13 @@ final class TelegramAccount: Identifiable {
         }
     }
 
-    func listChats(archived: Bool = false) async throws {
-        if archived ? didLoadArchive : didLoadChats { return }
-        try await moreChats(archived: archived)
-    }
-
-    func moreChats(archived: Bool) async throws {
-        let list = td(archived ? "chatListArchive" : "chatListMain")
-        do {
-            _ = try await request(td("loadChats", ["chat_list": list, "limit": 35]))
-        } catch let error as TelegramError where error.code == 404 {
-            // End of the list.
+    func loadChats(archived: Bool, initial: Bool = false) async {
+        let pages = archived ? archivePages : mainPages
+        guard isConnectedForUI, isReady, !initial || pages.page == 0 else { return }
+        await pages.load { [self] in
+            let list = td(archived ? "chatListArchive" : "chatListMain")
+            _ = try await request(td("loadChats", ["chat_list": list, "limit": 50]))
         }
-        if archived {
-            let result = try await request(td("getChats", ["chat_list": list, "limit": 100]))
-            for id in result.ids("chat_ids") {
-                if chats[id] == nil { _ = try? await chatDetails(id) }
-                chats[id]?.listedInArchive = true
-            }
-        }
-        if archived { didLoadArchive = true } else { didLoadChats = true }
     }
 
     func chatDetails(_ id: Int64) async throws -> ChatSummary {
@@ -1100,7 +1095,7 @@ final class TelegramAccount: Identifiable {
                     var note = "Проверьте этот вход в разделе «Устройства» на уже авторизованном устройстве."
                     if session.unconfirmed { note += " На момент проверки вход ещё не подтверждён." }
                     if session.platformMismatch {
-                        note += " Telegram указал Android для входа с iPhone. Проверьте платформу зарегистрированного приложения на my.telegram.org."
+                        note += " Telegram указал Android для входа с \(ClientPlatform.device). Проверьте платформу зарегистрированного приложения на my.telegram.org."
                     }
                     error = note
                 }
@@ -1384,8 +1379,8 @@ final class TelegramAccount: Identifiable {
             contactIDs = []
             bio = ""
             activeStories = [:]
-            didLoadChats = false
-            didLoadArchive = false
+            mainPages = ChatListPager()
+            archivePages = ChatListPager()
             didLoadContacts = false
             if eraseOnClose { onErase(id) }
             else if isRestarting && isConnectedForUI { start() }
@@ -1559,7 +1554,7 @@ extension TelegramAccount {
         let folder = try LocalVault.protectedDirectory(MediaSafety.videoDirectory)
         let file = folder.appending(path: "\(UUID()).jpg")
         defer { try? FileManager.default.removeItem(at: file) }
-        try avatar.jpeg.write(to: file, options: [.atomic, .completeFileProtection])
+        try avatar.jpeg.write(to: file, options: LocalVault.writeOptions)
         let result = try await request(avatar.uploadRequest(file: file), seconds: 90)
         guard result.type == "ok" else { throw ClientError.invalidResponse }
         clearAvatars()
