@@ -37,6 +37,8 @@ final class ArchiveDatabase {
             );
             CREATE INDEX IF NOT EXISTS byTime ON entries(stamp);
             CREATE INDEX IF NOT EXISTS byRoom ON entries(room, stamp);
+            CREATE INDEX IF NOT EXISTS changedByTime ON entries(stamp) WHERE changed=1;
+            CREATE INDEX IF NOT EXISTS mediaByTime ON entries(stamp) WHERE media IS NOT NULL;
             CREATE INDEX IF NOT EXISTS byMedia ON entries(media) WHERE media IS NOT NULL;
             CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY, size INTEGER NOT NULL);
             INSERT OR IGNORE INTO usage VALUES(1,0);
@@ -133,18 +135,4 @@ final class ArchiveDatabase {
         return result
     }
 
-    func trim(to limit: Int64) throws {
-        guard limit > 0 else { return }
-        var excess = try number("SELECT size FROM usage") - limit
-        while excess > 0 {
-            var last: (Int64, Int64)?
-            try run("SELECT stamp,rowid,length(payload)+mediaSize FROM entries ORDER BY stamp,rowid LIMIT 512") {
-                guard excess > 0 else { return }
-                excess -= sqlite3_column_int64($0, 2)
-                last = (sqlite3_column_int64($0, 0), sqlite3_column_int64($0, 1))
-            }
-            guard let last else { throw VaultError.storage }
-            try run("DELETE FROM entries WHERE (stamp,rowid) <= (?,?)", [.number(last.0), .number(last.1)])
-        }
-    }
 }

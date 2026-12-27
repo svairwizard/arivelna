@@ -29,36 +29,22 @@ struct HistoryScreen: View {
     let account: TelegramAccount
     var chatID: Int64?
     @State private var window = HistoryWindow()
-    @State private var changesOnly = false
+    @State private var changesOnly: Bool
+    init(account: TelegramAccount, chatID: Int64? = nil, changesOnly: Bool = false) {
+        self.account = account
+        self.chatID = chatID
+        _changesOnly = State(initialValue: changesOnly)
+    }
     @State private var confirmClear = false
     @State private var error: String?
 
     var body: some View {
         let records = window.records
-        let chat = chatID.flatMap { account.chats[$0] }
         NavigationStack {
             List {
-                if let chat, !chat.isSecret, chat.autoDelete == 0 {
-                    Section {
-                        Toggle("Сохранять этот чат", isOn: Binding(get: { account.archives(chat) }, set: { enable in
-                            var archive = account.archiveSettings
-                            if enable {
-                                if archive.scope == .off { archive.selectedChats = [] }
-                                archive.scope = .selected
-                                archive.selectedChats.insert(chat.id)
-                            } else {
-                                archive.selectedChats.remove(chat.id)
-                            }
-                            perform { try account.changeArchive(archive) }
-                        }))
-                        .disabled(account.archiveSettings.scope == .all)
-                    } footer: {
-                        if account.archiveSettings.scope == .all {
-                            Text("Сохранение включено для всех чатов. Режим можно изменить в настройках.")
-                        } else {
-                            Text("Сохраняются уже полученные сообщения и их правки. Срок хранения задаётся в настройках.")
-                        }
-                    }
+                if let chatID, let chat = account.chats[chatID], chat.autoDelete > 0 {
+                    Label("В этом чате включено автоудаление. Новые копии не сохраняются.", systemImage: "timer")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
                 Toggle("Только удаления и правки", isOn: $changesOnly)
                     .onChange(of: changesOnly) { _, _ in

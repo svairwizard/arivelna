@@ -49,14 +49,14 @@ final class TelegramAccount: Identifiable {
     private var groupHandles = [Int64: String]()
     @ObservationIgnored private let avatars: NSCache<NSNumber, CGImage> = {
         let cache = NSCache<NSNumber, CGImage>()
-        cache.countLimit = 48
-        cache.totalCostLimit = 4 * 1_048_576
+        cache.countLimit = 32
+        cache.totalCostLimit = 2 * 1_048_576
         return cache
     }()
     @ObservationIgnored private let thumbnails: NSCache<NSNumber, CGImage> = {
         let cache = NSCache<NSNumber, CGImage>()
         cache.countLimit = 24
-        cache.totalCostLimit = 6 * 1_048_576
+        cache.totalCostLimit = 2 * 1_048_576
         return cache
     }()
     @ObservationIgnored private var thumbnailTasks = [Int64: Task<CGImage?, Never>]()
@@ -65,6 +65,20 @@ final class TelegramAccount: Identifiable {
     private(set) var bio = ""
     private(set) var activeStories = [Int64: ActiveStories]()
     private(set) var currentChatID: Int64?
+    private(set) var currentTopicID: Int64?
+    private var forumGroups = Set<Int64>()
+
+    func hasTopics(_ chat: ChatSummary) -> Bool {
+        guard let group = chat.supergroupID, !chat.isChannel else { return false }
+        return forumGroups.contains(group) || chat.viewAsTopics == true
+    }
+
+    func forumTopics(_ chatID: Int64, query: String, cursor: TopicCursor) async throws
+        -> (items: [ForumTopic], next: TopicCursor?) {
+        let response = try await request(cursor.request(chat: chatID, query: query))
+        guard response.type == "forumTopics" else { throw ClientError.invalidResponse }
+        return (response.objects("topics").compactMap { ForumTopic($0, chatID: chatID) }, cursor.next(response))
+    }
     @ObservationIgnored private var currentOwner: UUID?
     private(set) var messages = [ChatMessage]()
     private(set) var hasOlder = true
@@ -98,6 +112,7 @@ final class TelegramAccount: Identifiable {
     private let tdFiles: URL
     private let tdDB: URL
     private let key: Data
+    @ObservationIgnored var onIdle: (() -> Void)?
     private let onErase: (UUID) -> Void
 
     init(id: UUID, credentials: TelegramCredentials, directory: URL, proxy: MTProtoProxy?, onErase: @escaping (UUID) -> Void) throws {
@@ -113,6 +128,7 @@ final class TelegramAccount: Identifiable {
         guard configuration.device.valid else { throw VaultError.storage }
         let archiveDirectory = directory.appending(path: "archive")
         settings = configuration
+        displayName = configuration.lastName ?? ""
         key = try LocalVault.accountKey(id, create: !FileManager.default.fileExists(atPath: directory.path))
         _ = try LocalVault.protectedDirectory(directory)
         tdDB = try LocalVault.protectedDirectory(directory.appending(path: "session"))
@@ -165,18 +181,18 @@ final class TelegramAccount: Identifiable {
 
     func changeArchive(_ archive: ArchiveSettings) throws {
         guard archiveSettings != archive else { return }
+        let previous = archiveSettings
         var update = settings
         update.archive = archive
-        update.ghost.retainHistory = archive.scope == .all
+        update.ghost.retainHistory = true
         try LocalVault.save(update, name: "settings.\(id.uuidString)")
         settings = update
         if thumbnails.totalCostLimit != archive.previewBudget {
             thumbnails.removeAllObjects()
             thumbnails.totalCostLimit = archive.previewBudget
         }
-        history.setRetention(archive.retention, limit: archive.byteLimit)
-        if let currentChatID, let chat = chats[currentChatID], archive.includes(chat) {
-            history.ingest(messages, chat: chat)
+        if previous.byteLimit != archive.byteLimit {
+            history.setRetention(.forever, limit: archive.byteLimit)
         }
     }
 
@@ -186,7 +202,6 @@ final class TelegramAccount: Identifiable {
         offlineTask?.cancel()
         offlineTask = nil
         if active {
-            history.pruneExpired()
             if client == nil { start() }
             else {
                 setNetwork(transportReady && !closeInProgress)
@@ -208,9 +223,19 @@ final class TelegramAccount: Identifiable {
     // In selected-only mode, release TDLib's caches and open files as well as stopping traffic.
     // A quick switch back during close is handled by authorizationStateClosed.
     func releaseInactiveSession() {
-        guard !isConnectedForUI, client != nil, !closeInProgress, !eraseOnClose, isReady else { return }
+        guard !isConnectedForUI, !closeInProgress, !eraseOnClose else { return }
+        if client == nil { drafts.flush(); history.flushPending(); onIdle?(); return }
+        guard isReady || authorization == "authorizationStateWaitPhoneNumber" else { return }
         isRestarting = true
         close()
+    }
+
+    func setLocalLabel(_ text: String) throws {
+        var next = settings
+        next.localLabel = AccountSettings.label(text)
+        guard next.localLabel != settings.localLabel else { return }
+        try LocalVault.save(next, name: "settings.\(id.uuidString)")
+        settings = next
     }
 
     func changeDevice(_ device: DeviceProfile) throws {
@@ -512,16 +537,17 @@ final class TelegramAccount: Identifiable {
         pendingPrefetch = nil
     }
 
-    func enterChat(_ chat: ChatSummary, owner: UUID, at messageID: Int64?) async throws {
+    func enterChat(_ chat: ChatSummary, owner: UUID, at messageID: Int64?, topic: Int64? = nil) async throws {
         guard !chat.isSecret else { throw ClientError.protectedContent }
         try Task.checkCancellation()
-        if currentOwner != owner || currentChatID != chat.id {
+        if currentOwner != owner || currentChatID != chat.id || currentTopicID != topic {
+            currentTopicID = topic
             currentOwner = owner
             pendingPrefetch = nil
             historyRequest = nil
             currentChatID = chat.id
             let live = chats[chat.id] ?? chat
-            messages = messageID == nil && live.autoDelete == 0 && !live.protectedContent ? recent.get(chat.id) ?? [] : []
+            messages = topic == nil && messageID == nil && live.autoDelete == 0 && !live.protectedContent ? recent.get(chat.id) ?? [] : []
             invalidatePage(chat.id)
             hasOlder = true
             awayFromLatest = false
@@ -560,15 +586,13 @@ final class TelegramAccount: Identifiable {
         drafts.flush()
         historyRequest = nil
         currentChatID = nil
+        currentTopicID = nil
         messages = []
         awayFromLatest = false
     }
 
-    private func historyPage(_ chat: ChatSummary, before cursor: Int64, count: Int) async throws -> [ChatMessage] {
-        let raw = try await request(td("getChatHistory", [
-            "chat_id": chat.id, "from_message_id": cursor, "offset": 0,
-            "limit": count + (cursor == 0 ? 0 : 1), "only_local": false
-        ]))
+    private func historyPage(_ chat: ChatSummary, before cursor: Int64, count: Int, topic: Int64? = nil) async throws -> [ChatMessage] {
+        let raw = try await request(ForumTopic.history(chat: chat.id, topic: topic, cursor: cursor, count: count))
         try Task.checkCancellation()
         guard raw.type == "messages" else { throw ClientError.invalidResponse }
         return HistoryPage.decode(raw.objects("messages"), chat: chats[chat.id] ?? chat, before: cursor, count: count)
@@ -583,10 +607,12 @@ final class TelegramAccount: Identifiable {
         var batch = [ChatMessage]()
         var reachedStart = false
         for _ in 0..<8 {
-            let page = try await historyPage(chat, before: cursor, count: 40 - batch.count)
+            let page = try await historyPage(chat, before: cursor, count: 40 - batch.count, topic: currentTopicID)
             guard historyRequest == token, currentChatID == chat.id else { return }
             guard let oldest = page.map(\.id).min() else { reachedStart = true; break }
             batch.append(contentsOf: page)
+            let live = chats[chat.id] ?? chat
+            if archives(live) { history.ingest(page, chat: live) }
             if before == 0 && messages.isEmpty { merge(page) }
             if batch.count >= 40 { break }
             cursor = oldest
@@ -598,8 +624,6 @@ final class TelegramAccount: Identifiable {
         }
         if before > 0 || messages.count <= 40 { hasOlder = !reachedStart }
         merge(batch, loadingOlder: before > 0)
-        let live = chats[chat.id] ?? chat
-        if archives(live) { history.ingest(batch, chat: live) }
     }
 
     func originalReply(for message: ChatMessage) async throws -> ChatMessage {
@@ -636,7 +660,7 @@ final class TelegramAccount: Identifiable {
     }
 
     func checkAttachment(_ media: DisplayMedia, message: Int64, chat: Int64) async throws {
-        guard currentChatID == chat, let summary = chats[chat], !summary.isSecret, summary.autoDelete == 0 else {
+        guard currentChatID == chat, let summary = chats[chat], !summary.isSecret else {
             throw ClientError.unsupportedMedia
         }
         let raw = try await request(td("getMessage", ["chat_id": chat, "message_id": message]))
@@ -657,13 +681,13 @@ final class TelegramAccount: Identifiable {
         return StoryViewData(value)
     }
 
-    func sendText(_ text: String, to chatID: Int64, replyTo: ReplyTarget? = nil) async throws {
+    func sendText(_ text: String, to chatID: Int64, replyTo: ReplyTarget? = nil, topic: Int64? = nil) async throws {
         let clean = TextSafety.clean(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         try await send(td("inputMessageText", [
             "text": TDObject.formattedText(clean),
             "link_preview_options": td("linkPreviewOptions", ["is_disabled": true])
-        ]), to: chatID, replyTo: replyTo)
+        ]), to: chatID, replyTo: replyTo, topic: topic)
     }
 
     func botCommands(in chat: ChatSummary) async throws -> [BotCommand] {
@@ -1141,11 +1165,12 @@ final class TelegramAccount: Identifiable {
         ["story_poster_chat_id": story.chatID, "story_id": story.storyID]
     }
 
-    private func send(_ content: TDObject, to chatID: Int64, replyTo: ReplyTarget? = nil) async throws {
+    private func send(_ content: TDObject, to chatID: Int64, replyTo: ReplyTarget? = nil, topic: Int64? = nil) async throws {
         guard chats[chatID]?.isSecret == false else { throw ClientError.protectedContent }
         var fields: TDObject = ["chat_id": chatID, "input_message_content": content]
+        let destination = try ForumTopic.destination(chat: chatID, topic: topic, reply: replyTo)
+        fields.merge(destination) { _, value in value }
         if let replyTo {
-            let replyFields = try replyTo.fields(for: chatID)
             do {
                 let properties = try await request(td("getMessageProperties", [
                     "chat_id": chatID, "message_id": replyTo.messageID
@@ -1154,11 +1179,14 @@ final class TelegramAccount: Identifiable {
             } catch let error as TelegramError where error.code == 404 || error.token == "MESSAGE_ID_INVALID" {
                 throw ClientError.replyUnavailable
             }
-            fields.merge(replyFields) { original, _ in original }
+        }
+        if let topic {
+            guard currentChatID == chatID, currentTopicID == topic else { throw ClientError.unavailable }
         }
         let raw = try await request(td("sendMessage", fields))
         let message = ChatMessage(raw, chat: chats[chatID])
         if message.chatID == currentChatID { merge([message]) }
+        if let room = chats[chatID], archives(room) { history.ingest([message], chat: room) }
         if message.failed {
             throw TelegramError(raw.object("sending_state").object("error"))
         }
@@ -1185,12 +1213,14 @@ final class TelegramAccount: Identifiable {
 
     private func merge(_ incoming: [ChatMessage], loadingOlder: Bool = false) {
         guard let currentChatID, !incoming.isEmpty else { return }
-        let trimmed = HistoryPage.merge(incoming, into: &messages, chatID: currentChatID, older: loadingOlder)
+        let visible = currentTopicID.map { id in incoming.filter { $0.topic?.forumID == id } } ?? incoming
+        guard !visible.isEmpty else { return }
+        let trimmed = HistoryPage.merge(visible, into: &messages, chatID: currentChatID, older: loadingOlder)
         if trimmed && loadingOlder { awayFromLatest = true }
         if trimmed && !loadingOlder { hasOlder = true }
     }
 
-    private func update(_ object: TDObject) {
+    func update(_ object: TDObject) {
         let chat = object.int("chat_id")
         switch object.type {
         case "updateAuthorizationState":
@@ -1205,12 +1235,19 @@ final class TelegramAccount: Identifiable {
                 let last = object.object("chat").object("last_message")
                 if !last.isEmpty, archives(value) { history.enqueue(ChatMessage(last, chat: value), chat: value) }
             }
+        case "updateForumTopicInfo":
+            let room = object.object("info").int("chat_id")
+            if let group = chats[room]?.supergroupID { forumGroups.insert(group) }
         case "updateChatPhoto":
             chats[chat]?.avatar = AvatarPhoto(object.object("photo"))
         case "updateSupergroup":
             let group = object.object("supergroup")
+            if group.bool("is_forum") { forumGroups.insert(group.int("id")) }
+            else { forumGroups.remove(group.int("id")) }
             let handles = group.object("usernames")["active_usernames"] as? [String]
             groupHandles[group.int("id")] = handles?.first.map(TextSafety.clean)
+        case "updateChatViewAsTopics":
+            chats[chat]?.viewAsTopics = object.bool("view_as_topics")
         case "updateChatNotificationSettings":
             chats[chat]?.updateMute(object.object("notification_settings"))
         case "updateSpeechRecognitionTrial":
@@ -1238,14 +1275,13 @@ final class TelegramAccount: Identifiable {
             let ttl = object.int("message_auto_delete_time")
             chats[chat]?.autoDelete = ttl
             if ttl > 0 {
-                history.forgetChat(chat)
+                history.flushPending()
                 if chat == currentChatID {
                     historyRequest = nil
                     for index in messages.indices {
-                        messages[index].ephemeral = true
-                        messages[index].attachment = nil
-                        messages[index].formatted = nil
-                        messages[index].voice = nil
+                        messages[index].autoDeleting = true
+                        messages[index].allowsLinks = false
+                        messages[index].botKeyboard = nil
                     }
                 }
             }
@@ -1291,11 +1327,11 @@ final class TelegramAccount: Identifiable {
             let edit = object.type == "updateMessageEdited" ? object.int("edit_date") : nil
             if chat == currentChatID, let index = messages.firstIndex(where: { $0.id == id }) {
                 if let edit {
-                    messages[index].edit = edit
-                    messages[index].botKeyboard = BotKeyboard(object.object("reply_markup"))
+                    messages[index].edit = max(messages[index].edit, edit)
+                    messages[index].botKeyboard = messages[index].temporary ? nil : BotKeyboard(object.object("reply_markup"))
                 } else { messages[index].apply(content) }
             }
-            if archiveSettings.includes(chat) { history.edited(chat: chat, id: id, content: content, edit: edit) }
+            if chats[chat]?.autoDelete ?? 0 == 0, archiveSettings.includes(chat) { history.edited(chat: chat, id: id, content: content, edit: edit) }
         case "updateDeleteMessages":
             invalidatePage(chat)
             let ids = (object["message_ids"] as? [NSNumber] ?? []).map(\.int64Value)
@@ -1330,7 +1366,14 @@ final class TelegramAccount: Identifiable {
         let item = TelegramUser(user)
         guard item.id > 0 else { return }
         if people[item.id] != item { people[item.id] = item }
-        if item.id == myUserID { displayName = item.name }
+        if item.id == myUserID {
+            displayName = item.name
+            if settings.lastName != item.name || settings.lastHandle != item.username {
+                settings.lastName = item.name
+                settings.lastHandle = item.username
+                try? LocalVault.save(settings, name: "settings.\(id.uuidString)")
+            }
+        }
         if didLoadContacts {
             if item.isContact && !contactIDs.contains(item.id) { contactIDs.insert(item.id) }
             if !item.isContact && contactIDs.contains(item.id) { contactIDs.remove(item.id) }
@@ -1372,6 +1415,8 @@ final class TelegramAccount: Identifiable {
             transportReady = false
             connection = ""
             currentChatID = nil
+            currentTopicID = nil
+            forumGroups = []
             historyRequest = nil
             messages = []
             chats = [:]
@@ -1384,6 +1429,7 @@ final class TelegramAccount: Identifiable {
             didLoadContacts = false
             if eraseOnClose { onErase(id) }
             else if isRestarting && isConnectedForUI { start() }
+            else if !isConnectedForUI { onIdle?() }
             isRestarting = false
         default:
             break
@@ -1466,6 +1512,7 @@ extension TelegramAccount {
         _ = try plan.request(revoke: revoke)
         let fresh = try await planRemoval(plan.target, chat: chat)
         guard fresh.title == plan.title else { throw ActionIssue.stale }
+        let archiveBoundary = plan.target == .clear || plan.target == .chat ? try history.lastRow(in: id) : nil
         let result = try await request(fresh.request(revoke: revoke))
         guard result.type == "ok" else { throw ClientError.invalidResponse }
         invalidatePage(id)
@@ -1475,7 +1522,7 @@ extension TelegramAccount {
             case .messages(let ids):
                 let deleted = Set(ids)
                 if currentChatID == id { messages.removeAll { deleted.contains($0.id) } }
-                try history.forgetMessages(chat: id, ids: deleted)
+                history.deleted(chat: id, ids: ids)
             case .chat, .clear, .leave:
                 if currentChatID == id {
                     messages = []
@@ -1491,9 +1538,8 @@ extension TelegramAccount {
                     chats[id]?.preview = ""
                     chats[id]?.lastDate = nil
                     chats[id]?.unread = 0
-                    drafts.set("", for: id)
-                    drafts.flush()
-                    try history.clear(chat: id)
+                    drafts.clear(chatID: id)
+                    if let archiveBoundary { try history.markRemoved(in: id, through: archiveBoundary) }
                 }
                 if plan.target != .clear { try changePreferences { $0.pin(id, enabled: false) } }
                 if drafts.hasStorageError { throw ActionIssue.localCleanup }
@@ -1502,7 +1548,7 @@ extension TelegramAccount {
     }
 
     func transcribe(_ message: ChatMessage) async throws {
-        guard let note = message.voice, !note.pending, note.transcript == nil, !message.ephemeral,
+        guard let note = message.voice, !note.pending, note.transcript == nil, !message.temporary,
               !message.pending, !message.failed, currentChatID == message.chatID,
               let chat = chats[message.chatID], !chat.isSecret, !chat.protectedContent, chat.autoDelete == 0
         else { throw ActionIssue.forbidden }
@@ -1543,8 +1589,10 @@ extension TelegramAccount {
         guard response.type == "message", response.int("chat_id") == original.chatID,
               response.int("id") == original.id else { throw ClientError.invalidResponse }
         invalidatePage(original.chatID)
+        let edited = ChatMessage(response, chat: chats[original.chatID])
+        if let room = chats[original.chatID], archives(room) { history.ingest([edited], chat: room) }
         if original.chatID == currentChatID, messages.contains(where: { $0.id == original.id }) {
-            merge([ChatMessage(response, chat: chats[original.chatID])])
+            merge([edited])
         }
         returnOfflineIfNeeded()
     }

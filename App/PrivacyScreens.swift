@@ -2,12 +2,10 @@ import SwiftUI
 
 struct TelegramPrivacyScreen: View {
     let account: TelegramAccount
-    let lockApp: () -> Void
 
     var body: some View {
         List {
             Section("Безопасность") {
-                Button("Заблокировать Arivelna", systemImage: "lock", action: lockApp)
                 NavigationLink("Ключи доступа") { LoginPasskeysScreen(account: account) }
                 NavigationLink("Двухэтапная аутентификация") { TelegramPasswordScreen(account: account) }
                 NavigationLink("Устройства") { PrivacyConnectionsScreen(account: account, websites: false) }

@@ -29,7 +29,8 @@ final class ArchiveAndChatTests: XCTestCase {
         XCTAssertEqual(settings.archiveSettings.byteLimit, 0)
         settings.archive = ArchiveSettings(scope: .off, retention: .month)
         let copy = try JSONDecoder().decode(AccountSettings.self, from: JSONEncoder().encode(settings))
-        XCTAssertEqual(copy.archiveSettings.scope, .off)
+        XCTAssertEqual(copy.archiveSettings.scope, .all)
+        XCTAssertEqual(copy.archiveSettings.retention, .forever)
         var prefs = ChatPreferences()
         prefs.pin(42, enabled: true)
         let legacy = try JSONEncoder().encode(prefs)
@@ -64,9 +65,8 @@ final class ArchiveAndChatTests: XCTestCase {
         XCTAssertNil(data.range(of: Data(chat.title.utf8)))
         XCTAssertThrowsError(try LocalHistory(directory: folder, key: Data(repeating: 17, count: 32)))
         reopened.setRetention(.forever, limit: initialSize / 4)
-        XCTAssertLessThanOrEqual(reopened.storedBytes, initialSize / 4)
-        XCTAssertGreaterThan(reopened.count, 0)
-        XCTAssertLessThan(reopened.count, 2040)
+        XCTAssertEqual(reopened.count, 2040)
+        XCTAssertEqual(reopened.items(changesOnly: true).first?.versions.count, 12)
         XCTAssertEqual(reopened.items().first?.id, 2040)
         try reopened.clear()
         XCTAssertEqual(reopened.storedBytes, 0)
@@ -87,6 +87,25 @@ final class ArchiveAndChatTests: XCTestCase {
         XCTAssertNil(video("thumbnailFormatWebp", 1024).thumbnail)
         XCTAssertNil(video("thumbnailFormatJpeg", 262145).thumbnail)
         XCTAssertNil(video("thumbnailFormatJpeg", 1024, id: 42).thumbnail)
+    }
+
+    func testMediaBudgetKeepsTextAndVersions() async throws {
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let history = try LocalHistory(directory: folder, key: key)
+        let picture = photo(1)
+        history.ingest([picture, message(2)], chat: chat)
+        history.edited(chat: chat.id, id: 2, content: td("messageText", ["text": TDObject.formattedText("Новое")]))
+        history.deleted(chat: chat.id, ids: [2])
+        let pixels = try TestImage.pixels(width: 20, height: 20)
+        await history.saveAttachment(.photo(pixels), message: picture, chat: chat)
+        XCTAssertGreaterThan(history.mediaBytes, 1)
+        history.setRetention(.forever, limit: 1)
+        XCTAssertEqual(history.mediaBytes, 0)
+        XCTAssertEqual(history.count, 2)
+        XCTAssertTrue(history.items().first?.removed == true)
+        XCTAssertEqual(history.items().first?.versions, ["Тест архива 2"])
+        XCTAssertNil(history.items().last?.media)
+        XCTAssertFalse(history.hasStorageError)
     }
 
     func testSealedPhotoRoundTripAndErase() async throws {

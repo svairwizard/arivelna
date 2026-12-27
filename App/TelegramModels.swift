@@ -124,6 +124,7 @@ struct ChatSummary: Identifiable, Hashable, Codable {
     let peerID: Int64
     let isChannel: Bool
     var protectedContent: Bool
+    var viewAsTopics: Bool?
     var autoDelete: Int64
     var order: Int64 = 0
     var archivedOrder: Int64 = 0
@@ -155,6 +156,7 @@ struct ChatSummary: Identifiable, Hashable, Codable {
         supergroupID = kind.type == "chatTypeSupergroup" ? kind.int("supergroup_id") : nil
         isChannel = kind.bool("is_channel")
         protectedContent = raw.bool("has_protected_content")
+        viewAsTopics = raw.bool("view_as_topics")
         autoDelete = raw.int("message_auto_delete_time")
         for position in raw.objects("positions") { setPosition(position) }
         if raw.objects("chat_lists").contains(where: { $0.type == "chatListArchive" }) {
@@ -170,6 +172,18 @@ struct ChatSummary: Identifiable, Hashable, Codable {
             preview = ChatMessage(message, chat: self).preview
             lastDate = message.int("date")
         }
+    }
+
+    func isSaved(by owner: Int64) -> Bool {
+        owner > 0 && type == "chatTypePrivate" && (peerID == owner || id == owner)
+    }
+
+    func presented(for owner: Int64) -> Self {
+        guard isSaved(by: owner) else { return self }
+        var copy = self
+        copy.title = "Избранное"
+        copy.avatar = nil
+        return copy
     }
 
     var isSecret: Bool { type == "chatTypeSecret" }
@@ -224,6 +238,7 @@ struct MessageTopicReference: Codable, Hashable {
         guard id != 0 else { return nil }
     }
 
+    var forumID: Int64? { type == "messageTopicForum" ? id : nil }
     var request: TDObject { td(type, [field: id]) }
 }
 
@@ -267,6 +282,12 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     var text = ""
     var botKeyboard: BotKeyboard? = nil
     var ephemeral: Bool
+    // A chat timer affects retention, not whether ordinary messages can be rendered.
+    var autoDeleting = false
+    var forwardedFrom: String?
+    var forwardedUser: Int64?
+    var forwardedChat: Int64?
+    var temporary: Bool { ephemeral || autoDeleting }
     var pending: Bool
     var failed: Bool
     var failureDescription: String?
@@ -294,12 +315,21 @@ struct ChatMessage: Identifiable, Codable, Hashable {
         outgoing = raw.bool("is_outgoing")
         timestamp = raw.int("date")
         edit = raw.int("edit_date")
+        let origin = raw.object("forward_info").object("origin")
+        switch origin.type {
+        case "messageOriginUser": forwardedUser = origin.int("sender_user_id")
+        case "messageOriginChat": forwardedChat = origin.int("sender_chat_id")
+        case "messageOriginChannel": forwardedChat = origin.int("chat_id")
+        case "messageOriginHiddenUser": forwardedFrom = TextSafety.clean(origin.string("sender_name"))
+        default: break
+        }
         topic = MessageTopicReference(raw.object("topic_id"))
         reply = MessageReplyReference(raw.object("reply_to"), chatID: chatID)
-        ephemeral = chat?.isSecret == true || (chat?.autoDelete ?? 0) > 0 ||
+        ephemeral = chat?.isSecret == true ||
             !raw.object("self_destruct_type").isEmpty ||
             !raw.object("ephemeral_content").isEmpty || raw.int("ephemeral_message_id") != 0 ||
-            ((raw["self_destruct_in"] as? NSNumber)?.doubleValue ?? 0) > 0 ||
+            ((raw["self_destruct_in"] as? NSNumber)?.doubleValue ?? 0) > 0
+        autoDeleting = (chat?.autoDelete ?? 0) > 0 ||
             ((raw["auto_delete_in"] as? NSNumber)?.doubleValue ?? 0) > 0
         let state = raw.object("sending_state")
         pending = state.type == "messageSendingStatePending"
@@ -309,7 +339,7 @@ struct ChatMessage: Identifiable, Codable, Hashable {
         }
         reactions = BasicReaction.counts(raw.object("interaction_info"))
         apply(raw.object("content"))
-        botKeyboard = BotKeyboard(raw.object("reply_markup"))
+        botKeyboard = temporary ? nil : BotKeyboard(raw.object("reply_markup"))
     }
 
     mutating func apply(_ content: TDObject) {
@@ -331,7 +361,7 @@ struct ChatMessage: Identifiable, Codable, Hashable {
             let type = $0.object("type")
             return type.type == "textEntityTypeTextUrl" && TelegramLink(type.string("url"))?.needsWarning == true
         }
-        allowsLinks = !ephemeral && formatted.string("text") == text && !text.isEmpty
+        allowsLinks = !temporary && formatted.string("text") == text && !text.isEmpty
         if !ephemeral, ["messagePhoto", "messageVideo"].contains(content.type) {
             attachment = DisplayMedia(content)
             if let attachment { thumbnail = MessageThumbnail(content, media: attachment) }
@@ -340,6 +370,9 @@ struct ChatMessage: Identifiable, Codable, Hashable {
 
     mutating func discardPresentationData() {
         thumbnail = nil
+        forwardedUser = nil
+        forwardedChat = nil
+        forwardedFrom = nil
         allowsLinks = false
         hiddenCommand = false
         botKeyboard = nil
@@ -367,15 +400,15 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     var displayText: String { TextSafety.clean(text) }
 
     var storable: Bool {
-        !ephemeral && !pending && !failed && id > 0 && !contentType.isEmpty
+        !temporary && !pending && !failed && id > 0 && !contentType.isEmpty
     }
 
     var canArchive: Bool {
-        !ephemeral && !pending && !failed && id > 0 && !displayText.isEmpty
+        !temporary && !pending && !failed && id > 0 && !displayText.isEmpty
     }
 
     func matchesLocalSearch(_ query: String) -> Bool {
-        !query.isEmpty && !ephemeral && displayText.localizedStandardContains(query)
+        !query.isEmpty && !temporary && displayText.localizedStandardContains(query)
     }
 
     var date: Date { Date(timeIntervalSince1970: TimeInterval(timestamp)) }

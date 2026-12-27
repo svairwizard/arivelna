@@ -68,9 +68,22 @@ struct AccountSettings: Codable {
     var archive: ArchiveSettings?
     var sessionEnded: Bool?
     var lastDisconnect: SessionDiagnostics?
+    var localLabel: String?
+    var lastName: String?
+    var lastHandle: String?
+
+    static func label(_ value: String) -> String? {
+        let cleaned = TextSafety.clean(value).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return cleaned.isEmpty ? nil : String(cleaned.prefix(48))
+    }
 
     var archiveSettings: ArchiveSettings {
-        archive ?? ArchiveSettings(scope: .all, retention: .forever)
+        // Old scope and expiry choices must not purge received text on startup.
+        var value = archive ?? ArchiveSettings(scope: .all, retention: .forever)
+        value.scope = .all
+        value.retention = .forever
+        value.selectedChats = []
+        return value
     }
 }
 
@@ -78,7 +91,11 @@ struct AccountSettings: Codable {
 final class LocalDrafts {
     private let file: URL
     private let key: Data
-    private var texts: [Int64: String] = [:]
+    private struct Content: Codable {
+        var chats = [Int64: String]()
+        var topics = [Int64: [Int64: String]]()
+    }
+    private var content = Content()
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var dirty = false
     private(set) var hasStorageError = false
@@ -88,18 +105,37 @@ final class LocalDrafts {
         self.key = key
         do {
             if FileManager.default.fileExists(atPath: file.path) {
-                texts = try LocalVault.openSealed([Int64: String].self, in: file, key: key)
+                if let saved = try? LocalVault.openSealed(Content.self, in: file, key: key) {
+                    content = saved
+                } else {
+                    content.chats = try LocalVault.openSealed([Int64: String].self, in: file, key: key)
+                }
             }
         } catch {
             hasStorageError = true
         }
     }
 
-    func text(for chatID: Int64) -> String { texts[chatID] ?? "" }
+    func text(for chatID: Int64, topic: Int64? = nil) -> String {
+        if let topic { return content.topics[chatID]?[topic] ?? "" }
+        return content.chats[chatID] ?? ""
+    }
 
-    func set(_ text: String, for chatID: Int64) {
-        guard text != self.text(for: chatID) else { return }
-        texts[chatID] = text.isEmpty ? nil : text
+    func clear(chatID: Int64) {
+        content.chats[chatID] = nil
+        content.topics[chatID] = nil
+        dirty = true
+        flush()
+    }
+
+    func set(_ text: String, for chatID: Int64, topic: Int64? = nil) {
+        guard text != self.text(for: chatID, topic: topic) else { return }
+        if let topic {
+            content.topics[chatID, default: [:]][topic] = text.isEmpty ? nil : text
+            if content.topics[chatID]?.isEmpty == true { content.topics[chatID] = nil }
+        } else {
+            content.chats[chatID] = text.isEmpty ? nil : text
+        }
         dirty = true
         guard saveTask == nil else { return }
         saveTask = Task { [weak self] in
@@ -114,8 +150,8 @@ final class LocalDrafts {
         saveTask = nil
         guard dirty else { return }
         do {
-            if !texts.isEmpty {
-                try LocalVault.saveSealed(texts, in: file, key: key)
+            if !content.chats.isEmpty || !content.topics.isEmpty {
+                try LocalVault.saveSealed(content, in: file, key: key)
             } else if FileManager.default.fileExists(atPath: file.path) {
                 try FileManager.default.removeItem(at: file)
             }

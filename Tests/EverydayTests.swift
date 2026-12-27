@@ -150,7 +150,7 @@ final class EverydayTests: XCTestCase {
         XCTAssertEqual(request.object("photo").type, "inputChatPhotoStatic")
     }
 
-    func testVoiceIsDisplayOnlyAndSuppressedForExpiringContent() throws {
+    func testVoiceIsDisplayOnlyForAutoDeletingChat() throws {
         let note = td("voiceNote", ["duration": 83, "voice": td("file", ["id": 10]),
             "speech_recognition_result": td("speechRecognitionResultText", ["text": "при\u{202e}вет"])])
         var raw = td("message", ["id": 2, "chat_id": 20, "content": td("messageVoiceNote", ["voice_note": note])])
@@ -161,6 +161,9 @@ final class EverydayTests: XCTestCase {
         value.discardPresentationData()
         XCTAssertNil(value.voice)
         raw["auto_delete_in"] = 20
+        XCTAssertNotNil(ChatMessage(raw, chat: chat()).voice)
+        XCTAssertFalse(ChatMessage(raw, chat: chat()).storable)
+        raw["self_destruct_type"] = td("messageSelfDestructTypeImmediately")
         XCTAssertNil(ChatMessage(raw, chat: chat()).voice)
         let trial = SpeechTrial(td("updateSpeechRecognitionTrial", ["weekly_count": 3, "left_count": 1, "max_media_duration": 45]))
         XCTAssertEqual(trial.left, 1)

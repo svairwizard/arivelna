@@ -15,14 +15,8 @@ struct ArivelnaMacApp: App {
     var body: some Scene {
         Window("Arivelna", id: "main") {
             Group {
-                if !hub.unlocked {
-                    VStack(spacing: 18) {
-                        Image(systemName: "lock.shield").font(.system(size: 48, weight: .light))
-                        Text("Arivelna").font(.largeTitle.bold())
-                        Button("Разблокировать") { Task { await hub.unlock() } }
-                            .keyboardShortcut(.defaultAction)
-                            .disabled(hub.authenticating)
-                    }
+                if hub.needsRecovery {
+                    StorageRecovery(hub: hub)
                 } else if !hub.credentialsConfigured {
                     MacSetup(hub: hub, proxy: $proxy)
                 } else {
@@ -30,15 +24,16 @@ struct ArivelnaMacApp: App {
                         .environment(hub)
                         .sheet(isPresented: $adding) {
                             DeviceProfileSheet(profile: DeviceProfile(), title: "Новый аккаунт", action: "Продолжить") {
-                                try hub.add(device: $0)
+                                try hub.add(device: $0, label: $1)
                             }
-                            .frame(width: 490, height: 360)
+                            .frame(width: 490, height: 465)
                             .modifier(MacPrivacyScreen())
                         }
                 }
             }
             .frame(minWidth: 930, maxWidth: .infinity, minHeight: 590, maxHeight: .infinity)
             .sheet(isPresented: $proxy) { ProxyScreen(hub: hub).frame(width: 520, height: 510).modifier(MacPrivacyScreen()) }
+            .tint(Color.arivelnaBlue)
             .formStyle(.grouped)
             .preferredColorScheme(hub.selected?.preferences.theme.scheme)
             .environment(\.openURL, OpenURLAction { _ in .discarded })
@@ -47,9 +42,6 @@ struct ArivelnaMacApp: App {
             .onAppear {
                 lifecycle.hub = hub
                 hub.setScene(active: NSApp.isActive, background: false)
-            }
-            .onChange(of: hub.unlocked) { _, unlocked in
-                if !unlocked { adding = false; proxy = false; section = .chats }
             }
             .alert("Arivelna", isPresented: Binding(get: { hub.error != nil }, set: {
                 if !$0 { hub.dismissError() }
@@ -62,15 +54,12 @@ struct ArivelnaMacApp: App {
             CommandGroup(replacing: .appSettings) {
                 Button("Настройки…") { section = .settings }
                     .keyboardShortcut(",")
-                    .disabled(!hub.unlocked || !hub.credentialsConfigured || adding || proxy)
+                    .disabled(hub.needsRecovery || !hub.credentialsConfigured || adding || proxy)
             }
             CommandMenu("Аккаунты") {
                 Button("Добавить аккаунт…") { adding = true }.keyboardShortcut("n", modifiers: [.command, .shift])
-                    .disabled(!hub.unlocked || !hub.credentialsConfigured || proxy || adding)
-                Button("Подключение…") { proxy = true }.disabled(!hub.unlocked || adding || proxy)
-                Divider()
-                Button("Заблокировать") { hub.lock() }.keyboardShortcut("l")
-                    .disabled(!hub.unlocked || hub.accounts.isEmpty)
+                    .disabled(hub.needsRecovery || !hub.credentialsConfigured || proxy || adding)
+                Button("Подключение…") { proxy = true }.disabled(hub.needsRecovery || adding || proxy)
             }
         }
     }
@@ -82,18 +71,6 @@ private final class MacLifecycle: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
-        let workspace = NSWorkspace.shared.notificationCenter
-        for event in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification,
-                      NSWorkspace.screensDidSleepNotification] {
-            workspace.addObserver(self, selector: #selector(lock), name: event, object: nil)
-        }
-        for event in [NSWindow.willMiniaturizeNotification, NSApplication.willHideNotification] {
-            NotificationCenter.default.addObserver(self, selector: #selector(lock), name: event, object: nil)
-        }
-    }
-
-    @objc private func lock() {
-        if hub?.accounts.isEmpty == false { hub?.lock() }
     }
 
     func applicationWillResignActive(_ notification: Notification) {
@@ -194,10 +171,12 @@ enum MacSection: CaseIterable {
 }
 
 private struct MacWorkspace: View {
+    @Environment(\.colorScheme) private var scheme
     let hub: AccountHub
     @Binding var section: MacSection
     @Binding var adding: Bool
     @State private var filter = ""
+    @State private var naming: TelegramAccount?
 
     var body: some View {
         NavigationSplitView {
@@ -205,29 +184,49 @@ private struct MacWorkspace: View {
                 ForEach(MacSection.allCases, id: \.self) { item in
                     if item == .settings || hub.selected?.isReady == true {
                         Button { section = item } label: {
-                            Label(item.title, systemImage: item.symbol)
+                            Label { Text(item.title) } icon: {
+                                Image(systemName: item.symbol).foregroundStyle(Color.arivelnaBlue)
+                            }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(7).contentShape(Rectangle())
-                                .background(section == item ? Color.primary.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                                .background(section == item ? Color.arivelnaBlue.opacity(0.16) : .clear, in: RoundedRectangle(cornerRadius: 7))
                         }.buttonStyle(.plain)
                     }
                 }
-                Section("Аккаунты · \(hub.accounts.count)") {
-                    if hub.accounts.count > 5 {
+                Section("Аккаунты · \(hub.profiles.count)") {
+                    if hub.profiles.count > 5 {
                         TextField("Поиск аккаунта", text: $filter).textFieldStyle(.roundedBorder)
                     }
-                    ForEach(Array(hub.accounts.enumerated()), id: \.element.id) { index, account in
-                        accountButton(account, index: index)
+                    ForEach(hub.profiles.enumerated(), id: \.element.id) { index, profile in
+                        if profile.matches(filter, index: index) {
+                            Button {
+                                hub.select(profile.id)
+                                section = .chats
+                            } label: {
+                                AccountRow(profile: profile, index: index, selected: hub.selectedID == profile.id)
+                                    .padding(6)
+                                    .background(hub.selectedID == profile.id ? Color.arivelnaBlue.opacity(0.16) : .clear,
+                                                in: RoundedRectangle(cornerRadius: 9))
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button("Личная подпись", systemImage: "pencil") {
+                                    hub.select(profile.id)
+                                    naming = profile.session
+                                }
+                            }
+                        }
                     }
                 }
             }
             .listStyle(.sidebar)
+            .foregroundStyle(scheme == .dark ? Color.white : Color.black)
             .safeAreaInset(edge: .bottom) {
                 HStack {
                     Button("Добавить аккаунт", systemImage: "plus") { adding = true }
                     Spacer()
-                    Button("Заблокировать", systemImage: "lock") { hub.lock() }
-                        .labelStyle(.iconOnly).disabled(hub.accounts.isEmpty)
+                    Button("Личная подпись", systemImage: "pencil") { naming = hub.selected }
+                        .labelStyle(.iconOnly).disabled(hub.selected == nil)
                 }.buttonStyle(.borderless).padding(14).background(.bar)
             }
             .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 300)
@@ -253,35 +252,11 @@ private struct MacWorkspace: View {
             }
             .id(hub.selectedID)
         }
+        .clientSheet(item: $naming) { LabelEditor(account: $0) }
         .onChange(of: hub.selectedID) { _, _ in filter = ""; section = .chats }
-        .onChange(of: hub.accounts.count) { _, count in if count <= 5 { filter = "" } }
+        .onChange(of: hub.profiles.count) { _, count in if count <= 5 { filter = "" } }
     }
 
-    @ViewBuilder private func accountButton(_ account: TelegramAccount, index: Int) -> some View {
-        let title = account.displayName.isEmpty ? "Аккаунт \(index + 1)" : account.displayName
-        let handle = account.me?.username.map { "@\($0)" }
-        let selected = hub.selectedID == account.id
-        if filter.isEmpty || title.localizedCaseInsensitiveContains(filter) ||
-            handle?.localizedCaseInsensitiveContains(filter) == true || String(index + 1) == filter {
-            Button {
-                hub.select(account.id)
-                section = .chats
-            } label: {
-                HStack(spacing: 8) {
-                    AvatarView(account: account, title: title, photo: account.me?.avatar, size: 30)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(title).fontWeight(.medium)
-                        Text(account.sessionEnded ? "Сессия завершена" : handle ?? "№ \(index + 1)")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }.lineLimit(1)
-                    Spacer(minLength: 0)
-                    if selected { Image(systemName: "checkmark").font(.caption.bold()) }
-                }
-                .padding(6).contentShape(Rectangle())
-                .background(selected ? Color.primary.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 8))
-            }.buttonStyle(.plain)
-        }
-    }
 }
 
 struct MacConversationArea: View {
@@ -305,7 +280,7 @@ struct MacConversationArea: View {
                                     .environment(\.macDestination, $destination)
                             }
                         }
-                        .frame(minWidth: 265, idealWidth: 330, maxWidth: 480, maxHeight: .infinity, alignment: .top)
+                        .frame(minWidth: 265, idealWidth: 320, maxWidth: 385, maxHeight: .infinity, alignment: .top)
                         NavigationStack {
                             switch destination {
                             case .chat(let chat, let messageID):
@@ -315,7 +290,7 @@ struct MacConversationArea: View {
                                 MediaViewer(account: account, source: .story(key), pushed: true)
                             case nil:
                                 ZStack {
-                                    Color.chatBackground
+                                    ConversationBackdrop()
                                     Text("Выберите чат")
                                         .font(.callout.weight(.medium))
                                         .foregroundStyle(.secondary)

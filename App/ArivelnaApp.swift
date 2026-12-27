@@ -12,19 +12,8 @@ struct ArivelnaApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if hub.unlocked {
-                    HomeScreen(hub: hub)
-                } else {
-                    VStack(spacing: 20) {
-                        Image(systemName: "lock.shield")
-                            .font(.system(size: 44, weight: .light))
-                        Text("Arivelna").font(.title.bold())
-                        Button("Разблокировать") { Task { await hub.unlock() } }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(hub.authenticating)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+                if hub.needsRecovery { StorageRecovery(hub: hub) }
+                else { HomeScreen(hub: hub) }
             }
             .tint(Color.accentColor)
             .preferredColorScheme(hub.selected?.preferences.theme.scheme)
@@ -101,7 +90,7 @@ struct HomeScreen: View {
         }
         .clientSheet(isPresented: $addAccount) {
             DeviceProfileSheet(profile: DeviceProfile(), title: "Новый аккаунт", action: "Продолжить") {
-                try hub.add(device: $0)
+                try hub.add(device: $0, label: $1)
             }
         }
         .clientSheet(isPresented: $openPreferences) {
@@ -173,20 +162,54 @@ private struct AccountSwitcher: View {
     let addAccount: () -> Void
 
     var body: some View {
-        Menu {
-            ForEach(Array(hub.accounts.enumerated()), id: \.element.id) { index, account in
-                Button {
-                    hub.select(account.id)
-                } label: {
-                    Label(account.displayName.isEmpty ? "Аккаунт \(index + 1)" : account.displayName,
-                          systemImage: account.sessionEnded ? "exclamationmark.shield" : (hub.selectedID == account.id ? "checkmark" : "person"))
-                }
-            }
-            Button("Добавить аккаунт", systemImage: "person.badge.plus", action: addAccount)
+        Button {
+            switching = true
         } label: {
-            Label("Аккаунты", systemImage: "person.crop.circle")
+            if let profile = hub.selectedProfile, let account = profile.session {
+                AvatarView(account: account, title: profile.title(0), photo: account.me?.avatar, size: 30)
+                    .overlay(alignment: .bottomTrailing) {
+                        Image(systemName: "chevron.down.circle.fill").font(.caption2.bold())
+                            .symbolRenderingMode(.palette).foregroundStyle(.white, Color.accentColor)
+                    }
+            } else {
+                Image(systemName: "person.crop.circle")
+            }
+        }
+        .accessibilityLabel("Аккаунты")
+        .sheet(isPresented: $switching, onDismiss: {
+            if shouldAdd { shouldAdd = false; addAccount() }
+        }) {
+            NavigationStack {
+                List {
+                    Button("Добавить аккаунт", systemImage: "person.badge.plus") {
+                        shouldAdd = true
+                        switching = false
+                    }
+                    ForEach(hub.profiles.enumerated(), id: \.element.id) { index, profile in
+                        if profile.matches(filter, index: index) {
+                            Button {
+                                hub.select(profile.id)
+                                switching = false
+                            } label: {
+                                AccountRow(profile: profile, index: index, selected: hub.selectedID == profile.id)
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+                .navigationTitle("Аккаунты")
+                .inlineTitle()
+                .searchable(text: $filter, prompt: "Подпись, имя, @username или номер")
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { switching = false } } }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .onDisappear { filter = "" }
         }
     }
+
+    @State private var switching = false
+    @State private var shouldAdd = false
+    @State private var filter = ""
 }
 
 #endif
@@ -232,12 +255,23 @@ struct DeviceProfileSheet: View {
     @State var profile: DeviceProfile
     let title: String
     let action: String
-    let save: (DeviceProfile) throws -> Void
+    var editingDevice = false
+    let save: (DeviceProfile, String) throws -> Void
+    @State private var label = ""
     @State private var error: String?
 
     var body: some View {
         NavigationStack {
             Form {
+                if !editingDevice {
+                    Section {
+                        TextField("Например, Работа", text: $label).onChange(of: label) { _, value in
+                            label = String(value.prefix(48))
+                        }
+                    } header: { Text("Личная подпись") } footer: {
+                        Text("Видна только вам на этом устройстве.")
+                    }
+                }
                 Section {
                     TextField("Модель", text: $profile.model)
                     TextField("Версия системы", text: $profile.system)
@@ -261,7 +295,7 @@ struct DeviceProfileSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(action) {
-                        do { try save(profile); dismiss() }
+                        do { try save(profile, label); dismiss() }
                         catch { self.error = error.localizedDescription }
                     }.disabled(!profile.valid)
                 }
@@ -386,12 +420,28 @@ struct SettingsScreen: View {
     @State private var profile = false
     @State private var proxy = false
     @State private var eraseArchive = false
+    @State private var changes = false
+    @State private var naming = false
     @State private var logout = false
 
     var body: some View {
         NavigationStack {
             Form {
                 if let account {
+                    Section {
+                        Button { naming = true } label: {
+                            HStack(spacing: 12) {
+                                AvatarView(account: account, title: account.localTitle, photo: account.me?.avatar, size: 46)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(account.localTitle).font(.headline).foregroundStyle(.primary)
+                                    Text(account.settings.localLabel == nil ? "Добавить личную подпись" : "Изменить личную подпись")
+                                        .font(.subheadline).foregroundStyle(Color.accentColor)
+                                }
+                                Spacer()
+                                Image(systemName: "pencil").foregroundStyle(Color.accentColor)
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
                     if account.isReady {
                         Section {
                             NavigationLink {
@@ -400,7 +450,7 @@ struct SettingsScreen: View {
                                 Label("Чаты и оформление", systemImage: "textformat.size")
                             }
                             NavigationLink {
-                                TelegramPrivacyScreen(account: account, lockApp: hub.lock)
+                                TelegramPrivacyScreen(account: account)
                             } label: {
                                 Label("Конфиденциальность", systemImage: "lock.shield")
                             }
@@ -410,24 +460,7 @@ struct SettingsScreen: View {
                         NavigationLink {
                             StorageScreen(account: account)
                         } label: { Label("Память и данные", systemImage: "internaldrive") }
-                        Picker("Сохранять", selection: Binding(get: { account.archiveSettings.scope }, set: { scope in
-                            var archive = account.archiveSettings
-                            archive.scope = scope
-                            perform { try account.changeArchive(archive) }
-                        })) {
-                            ForEach(ArchiveSettings.Scope.allCases, id: \.self) { scope in
-                                Text(scope.title).tag(scope)
-                            }
-                        }
-                        Picker("Хранить", selection: Binding(get: { account.archiveSettings.retention }, set: { retention in
-                            var archive = account.archiveSettings
-                            archive.retention = retention
-                            perform { try account.changeArchive(archive) }
-                        })) {
-                            ForEach(ArchiveSettings.Retention.allCases, id: \.self) { retention in
-                                Text(retention.title).tag(retention)
-                            }
-                        }
+                        Button("Удаления и правки", systemImage: "clock.arrow.circlepath") { changes = true }
                         Button("Очистить локальную историю", role: .destructive) { eraseArchive = true }
                         if account.history.hasStorageError {
                             Text("Локальная история не сохранилась.").font(.footnote).foregroundStyle(.secondary)
@@ -435,7 +468,7 @@ struct SettingsScreen: View {
                     } header: {
                         Text("Локальная история")
                     } footer: {
-                        Text("Копии хранятся на этом \(ClientPlatform.device). Срок считается от даты сообщения. Секретные чаты, автоудаление и временные сообщения исключены. Отключение останавливает сохранение новых копий.")
+                        Text("Копии хранятся на этом \(ClientPlatform.device). Текст, правки и удаления сохраняются автоматически. Секретные чаты, автоудаление и одноразовые сообщения исключены.")
                     }
                     Section("Аккаунт") {
                         Button {
@@ -453,9 +486,11 @@ struct SettingsScreen: View {
                 }
                 Section("Приложение") {
                     Toggle("Синхронизировать все аккаунты", isOn: $hub.syncAll)
-                    if !hub.accounts.isEmpty {
-                        Button("Заблокировать", systemImage: "lock") { hub.lock() }
-                    } else {
+                    if !hub.syncAll {
+                        Text("В сети только выбранный аккаунт. Остальные получают сообщения при переключении и могут пропустить правки или удаления.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if hub.profiles.isEmpty {
                         Button("Удалить API ID и API hash", role: .destructive) {
                             perform { try hub.forgetAPICredentials(); dismiss() }
                         }
@@ -470,10 +505,16 @@ struct SettingsScreen: View {
                     ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } }
                 }
             }
+            .clientSheet(isPresented: $naming) {
+                if let account { LabelEditor(account: account) }
+            }
+            .clientSheet(isPresented: $changes) {
+                if let account { HistoryScreen(account: account, changesOnly: true) }
+            }
             .clientSheet(isPresented: $profile) {
                 if let account {
-                    DeviceProfileSheet(profile: account.settings.device, title: "Профиль устройства", action: "Сохранить") {
-                        try account.changeDevice($0)
+                    DeviceProfileSheet(profile: account.settings.device, title: "Профиль устройства", action: "Сохранить", editingDevice: true) { device, _ in
+                        try account.changeDevice(device)
                     }
                 }
             }

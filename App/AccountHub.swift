@@ -1,20 +1,61 @@
 import Foundation
-import LocalAuthentication
 import Observation
+
+// A saved identity need not keep a TDLib instance or an open SQLite database.
+@Observable @MainActor
+final class AccountProfile: Identifiable {
+    let id: UUID
+    var session: TelegramAccount?
+    @ObservationIgnored private lazy var cached = try? LocalVault.get(AccountSettings.self, name: "settings.\(id.uuidString)")
+
+    init(_ id: UUID, session: TelegramAccount? = nil) {
+        self.id = id
+        self.session = session
+    }
+
+    private var settings: AccountSettings? { session?.settings ?? cached }
+    var name: String { session?.displayName.nonempty ?? settings?.lastName ?? "" }
+    var label: String? { settings?.localLabel }
+    var handle: String? { session?.me?.username ?? settings?.lastHandle }
+    var ended: Bool { settings?.sessionEnded == true }
+    func title(_ index: Int) -> String { label ?? name.nonempty ?? "Аккаунт \(index + 1)" }
+
+    func matches(_ text: String, index: Int) -> Bool {
+        guard !text.isEmpty else { return true }
+        return title(index).localizedStandardContains(text) || name.localizedStandardContains(text)
+            || (handle.map { "@\($0)".localizedStandardContains(text) } ?? false)
+            || String(index + 1) == text
+    }
+
+    func unload() {
+        cached = session?.settings
+        session = nil
+    }
+}
+
+private extension String {
+    var nonempty: String? { isEmpty ? nil : self }
+}
 
 @Observable @MainActor
 final class AccountHub {
     private let defaults: UserDefaults
     private var root: URL?
     private(set) var credentialsConfigured = false
-    private(set) var accounts: [TelegramAccount] = []
+    private(set) var profiles: [AccountProfile] = []
     private(set) var selectedID: UUID?
-    private(set) var unlocked = false
     private(set) var foreground = false
-    private(set) var authenticating = false
     private(set) var error: String?
     private(set) var proxy: MTProtoProxy?
     private var networkSettingsAvailable = false
+    private var credentials: TelegramCredentials?
+    private var byID: [UUID: AccountProfile] = [:]
+    @ObservationIgnored private var startSessions: Task<Void, Never>?
+    var accounts: [TelegramAccount] { profiles.compactMap(\.session) }
+    var selected: TelegramAccount? { selectedID.flatMap { byID[$0]?.session } }
+    var selectedProfile: AccountProfile? { selectedID.flatMap { byID[$0] } }
+    var needsRecovery: Bool { !networkSettingsAvailable || (!profiles.isEmpty && selected == nil) }
+
     var syncAll: Bool {
         didSet {
             defaults.set(syncAll, forKey: "foregroundSyncAll")
@@ -25,83 +66,62 @@ final class AccountHub {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         syncAll = defaults.object(forKey: "foregroundSyncAll") as? Bool ?? true
-        selectedID = defaults.string(forKey: "account.selected").flatMap(UUID.init(uuidString:))
+        let saved = defaults.string(forKey: "account.selected").flatMap(UUID.init(uuidString:))
+        var seen = Set<UUID>()
+        for value in defaults.stringArray(forKey: "account.ids") ?? [] {
+            guard let id = UUID(uuidString: value), seen.insert(id).inserted else { continue }
+            let profile = AccountProfile(id)
+            profiles.append(profile)
+            byID[id] = profile
+        }
+        selectedID = saved.flatMap { byID[$0]?.id } ?? profiles.first?.id
+        restore()
+    }
+
+    func restore() {
         do {
             root = try LocalVault.root()
             proxy = try LocalVault.get(MTProtoProxy.self, name: "network.mtproto")
+            credentials = try LocalVault.get(TelegramCredentials.self, name: "telegram.api")
+            credentialsConfigured = credentials != nil
             networkSettingsAvailable = true
-            credentialsConfigured = try LocalVault.get(TelegramCredentials.self, name: "telegram.api") != nil
-        } catch {
-            self.error = error.localizedDescription
-        }
-        unlocked = accountIDs.isEmpty
-    }
-
-    var selected: TelegramAccount? {
-        accounts.first { $0.id == selectedID }
-    }
-
-    private var accountIDs: [UUID] {
-        (defaults.stringArray(forKey: "account.ids") ?? []).compactMap(UUID.init(uuidString:))
+            if let profile = selectedProfile { try load(profile) }
+            error = nil
+            updateConnections()
+        } catch { self.error = error.localizedDescription }
     }
 
     func setScene(active: Bool, background: Bool) {
+        guard active != foreground else { return }
         foreground = active
-        if background {
-            unlocked = accountIDs.isEmpty
-        }
-        updateConnections()
+        if active && needsRecovery { restore() }
+        else { updateConnections() }
     }
 
-    func unlock() async {
-        guard !authenticating else { return }
-        authenticating = true
-        defer { authenticating = false }
-        let context = LAContext()
-        do {
-            guard try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Разблокировать Arivelna") else { return }
-            if !networkSettingsAvailable {
-                proxy = try LocalVault.get(MTProtoProxy.self, name: "network.mtproto")
-                networkSettingsAvailable = true
-            }
-            if accounts.isEmpty && !accountIDs.isEmpty { try restore() }
-            unlocked = true
-            updateConnections()
-        } catch let failure as LAError {
-            if failure.code != .userCancel && failure.code != .appCancel && failure.code != .systemCancel {
-                #if os(macOS)
-                error = "Разблокируйте Arivelna с помощью Touch ID или пароля Mac."
-                #else
-                error = "Разблокируйте Arivelna с помощью Face ID или кода iPhone."
-                #endif
-            }
-        } catch {
-            self.error = error.localizedDescription
-        }
-        context.invalidate()
+    private func persistIDs() {
+        defaults.set(profiles.map { $0.id.uuidString }, forKey: "account.ids")
     }
 
-    func lock() {
-        unlocked = false
-        updateConnections()
+    private func load(_ profile: AccountProfile) throws {
+        guard profile.session == nil else { return }
+        guard let credentials, let root else { throw SetupError.invalidCredentials }
+        profile.session = try makeAccount(profile.id, credentials, root)
     }
 
     func configure(id: String, hash: String) throws {
-        guard accountIDs.isEmpty, let credentials = TelegramCredentials(id: id, hash: hash) else {
+        guard profiles.isEmpty, let credentials = TelegramCredentials(id: id, hash: hash) else {
             throw SetupError.invalidCredentials
         }
         try LocalVault.save(credentials, name: "telegram.api")
+        self.credentials = credentials
         credentialsConfigured = true
     }
 
-    func add(device: DeviceProfile) throws {
-        guard unlocked, let root,
-              let credentials = try LocalVault.get(TelegramCredentials.self, name: "telegram.api") else {
-            throw SetupError.noSlot
-        }
+    func add(device: DeviceProfile, label: String = "") throws {
+        guard networkSettingsAvailable, let root, let credentials else { throw SetupError.noSlot }
         guard device.valid else { throw SetupError.invalidProfile }
         let id = UUID()
-        let settings = AccountSettings(device: device)
+        let settings = AccountSettings(device: device, localLabel: AccountSettings.label(label))
         try LocalVault.save(settings, name: settingsName(id))
         let account: TelegramAccount
         do {
@@ -113,20 +133,26 @@ final class AccountHub {
             if FileManager.default.fileExists(atPath: directory.path) { try? FileManager.default.removeItem(at: directory) }
             throw error
         }
-        accounts.append(account)
-        defaults.set((accountIDs + [id]).map(\.uuidString), forKey: "account.ids")
+        let profile = AccountProfile(id, session: account)
+        profiles.append(profile)
+        byID[id] = profile
+        persistIDs()
         select(id)
     }
 
     func select(_ id: UUID) {
-        guard accounts.contains(where: { $0.id == id }) else { return }
-        if selectedID != id {
-            selected?.drafts.flush()
-            selected?.clearTransientCaches()
+        guard let profile = byID[id] else { return }
+        do { try load(profile) }
+        catch { self.error = error.localizedDescription; return }
+        let previous = selectedProfile
+        if previous !== profile {
+            previous?.session?.drafts.flush()
+            previous?.session?.clearTransientCaches()
         }
         selectedID = id
         defaults.set(id.uuidString, forKey: "account.selected")
-        updateConnections()
+        if !syncAll, let previous, previous !== profile { deactivate(previous) }
+        profile.session?.setForeground(networkSettingsAvailable && foreground)
     }
 
     func changeProxy(_ proxy: MTProtoProxy?) throws {
@@ -139,30 +165,27 @@ final class AccountHub {
     }
 
     func forgetAPICredentials() throws {
-        guard accountIDs.isEmpty else { throw SetupError.noSlot }
+        guard profiles.isEmpty else { throw SetupError.noSlot }
         try LocalVault.remove("telegram.api")
+        credentials = nil
         credentialsConfigured = false
     }
 
     func dismissError() { error = nil }
 
-    private func restore() throws {
-        guard let root, let credentials = try LocalVault.get(TelegramCredentials.self, name: "telegram.api") else {
-            throw SetupError.invalidCredentials
-        }
-        credentialsConfigured = true
-        accounts = try accountIDs.map { try makeAccount($0, credentials, root) }
-        if selected == nil, let first = accounts.first { select(first.id) }
-    }
-
     private func makeAccount(_ id: UUID, _ credentials: TelegramCredentials, _ root: URL) throws -> TelegramAccount {
-        try TelegramAccount(id: id, credentials: credentials, directory: root.appending(path: id.uuidString), proxy: proxy) { [weak self] id in
+        let session = try TelegramAccount(id: id, credentials: credentials, directory: root.appending(path: id.uuidString), proxy: proxy) { [weak self] id in
             self?.erase(id)
         }
+        session.onIdle = { [weak self] in
+            guard let self, !self.syncAll, self.selectedID != id else { return }
+            self.byID[id]?.unload()
+        }
+        return session
     }
 
     private func erase(_ id: UUID) {
-        if let account = accounts.first(where: { $0.id == id }) {
+        if let account = byID[id]?.session {
             account.drafts.flush()
             account.history.closeForErasure()
         }
@@ -176,18 +199,43 @@ final class AccountHub {
         } catch {
             self.error = "Часть локальных данных не удалось удалить. \(error.localizedDescription)"
         }
-        accounts.removeAll { $0.id == id }
-        defaults.set(accountIDs.filter { $0 != id }.map(\.uuidString), forKey: "account.ids")
+        byID[id] = nil
+        profiles.removeAll { $0.id == id }
+        persistIDs()
         if selectedID == id { selectedID = nil }
-        if let next = accounts.first, selectedID == nil { select(next.id) }
-        if accounts.isEmpty { defaults.removeObject(forKey: "account.selected") }
+        if let next = profiles.first, selectedID == nil { select(next.id) }
+        if profiles.isEmpty { defaults.removeObject(forKey: "account.selected") }
+    }
+
+    private func deactivate(_ profile: AccountProfile) {
+        guard let session = profile.session else { return }
+        session.setForeground(false)
+        session.releaseInactiveSession()
     }
 
     private func updateConnections() {
-        for account in accounts {
-            let included = syncAll || account.id == selectedID
-            account.setForeground(networkSettingsAvailable && unlocked && foreground && included)
-            if !included { account.releaseInactiveSession() }
+        startSessions?.cancel()
+        startSessions = nil
+        let active = networkSettingsAvailable && foreground
+        selected?.setForeground(active)
+        guard active && syncAll else {
+            for profile in profiles where profile.id != selectedID {
+                if syncAll { profile.session?.setForeground(false) }
+                else { deactivate(profile) }
+            }
+            return
+        }
+        // Keep the selected chat responsive while restoring a long account list.
+        startSessions = Task { [weak self] in
+            guard let self else { return }
+            for profile in profiles {
+                guard !Task.isCancelled, foreground, syncAll else { break }
+                guard profile.id != selectedID, byID[profile.id] === profile else { continue }
+                do { try load(profile) }
+                catch { self.error = error.localizedDescription; continue }
+                profile.session?.setForeground(true)
+                await Task.yield()
+            }
         }
     }
 

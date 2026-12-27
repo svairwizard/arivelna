@@ -158,7 +158,7 @@ struct RecentPages {
     mutating func insert(_ messages: [ChatMessage], for chat: ChatSummary, now: ContinuousClock.Instant = .now) {
         remove(chat.id)
         guard !chat.isSecret, !chat.protectedContent, chat.autoDelete == 0 else { return }
-        let safe = messages.filter { $0.chatID == chat.id && !$0.ephemeral && !$0.pending && !$0.failed && $0.id > 0 }
+        let safe = messages.filter { $0.chatID == chat.id && !$0.temporary && !$0.pending && !$0.failed && $0.id > 0 }
         guard safe.count == messages.count, !safe.isEmpty else { return }
         if order.count >= Self.limit, let first = order.first { remove(first) }
         let page = safe.sorted { $0.id < $1.id }.suffix(40)

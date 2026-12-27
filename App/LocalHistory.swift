@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import CryptoKit
 import ImageIO
+import SQLite3
 
 struct ArchiveSettings: Codable, Equatable {
     enum Scope: String, CaseIterable, Codable {
@@ -45,7 +46,7 @@ struct ArchiveSettings: Codable, Equatable {
     var selectedChats: Set<Int64> = []
     var limitMiB: Int?
     var previewMiB: Int?
-    var previewBudget: Int { min(24, max(2, previewMiB ?? 6)) * 1_048_576 }
+    var previewBudget: Int { min(24, max(2, previewMiB ?? 2)) * 1_048_576 }
     var keepMedia: Bool?
     var byteLimit: Int64 { Int64(min(1_048_576, max(0, limitMiB ?? 0))) * 1_048_576 }
 
@@ -148,12 +149,12 @@ final class LocalHistory {
         pruneExpired()
         try emptyTrash()
         // A crash between writing a sealed attachment and committing its reference can leave an orphan.
-        for file in try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
-            let name = file.lastPathComponent
-            guard UUID(uuidString: name) != nil else { continue }
-            if try database.number("SELECT EXISTS(SELECT 1 FROM entries WHERE media=?)", [.bytes(Data(name.utf8))]) == 0 {
-                try manager.removeItem(at: file)
+        var files = Set(try manager.contentsOfDirectory(atPath: directory.path).filter { UUID(uuidString: $0) != nil })
+        if !files.isEmpty {
+            try database.run("SELECT media FROM entries WHERE media IS NOT NULL") {
+                files.remove(String(decoding: try database.data($0), as: UTF8.self))
             }
+            for name in files { try manager.removeItem(at: directory.appending(path: name)) }
         }
     }
 
@@ -232,7 +233,6 @@ final class LocalHistory {
         do {
             try database.transaction {
                 changed = try body()
-                if changed { try database.trim(to: byteLimit) }
             }
         } catch {
             hasStorageError = true
@@ -249,6 +249,8 @@ final class LocalHistory {
     // snapshots. A later edit, removal or change of policy always drains them first.
     func enqueue(_ message: ChatMessage, chat: ChatSummary) {
         guard message.storable, !chat.isSecret, chat.autoDelete == 0, message.chatID == chat.id else { return }
+        if let last = pending.last, last.0.id == chat.id, last.0.title == chat.title,
+           last.1 == message { return }
         pending.append((chat, message))
         if pending.count >= 40 { flushPending(); return }
         guard batchTask == nil else { return }
@@ -323,9 +325,13 @@ final class LocalHistory {
         try? commit {
             guard let record = try read(chat, id), !record.removed else { return false }
             var message = record.message
-            if let edit { message.edit = edit } else { message.apply(content) }
+            if let edit {
+                guard edit > message.edit else { return false }
+                message.edit = edit
+            } else { message.apply(content) }
             let identity = edit != nil ? record.mediaIdentity : message.attachment.map { fingerprint($0) }
             message.discardPresentationData()
+            if message == record.message && identity == record.mediaIdentity { return false }
             if message.storable {
                 try update(message, identity: identity, record: record)
             } else {
@@ -362,6 +368,58 @@ final class LocalHistory {
         do { try clear(chat: chat) } catch { hasStorageError = true }
     }
 
+    // Capture a boundary before requesting a chat clear. Arrivals during the request stay live.
+    func lastRow(in chat: Int64) throws -> Int64 {
+        flushPending()
+        return try database.number("SELECT coalesce(max(rowid),0) FROM entries WHERE room=?", [roomID(chat)])
+    }
+
+    func markRemoved(in chat: Int64, through boundary: Int64) throws {
+        try commit {
+            var cursor: Int64 = 0
+            var changed = false
+            while cursor < boundary {
+                var batch = [HistoryRecord]()
+                let previous = cursor
+                try database.run("SELECT rowid,id,payload FROM entries WHERE room=? AND rowid>? AND rowid<=? ORDER BY rowid LIMIT 128",
+                                 [roomID(chat), .number(cursor), .number(boundary)]) {
+                    cursor = sqlite3_column_int64($0, 0)
+                    var record = try database.open(HistoryRecord.self, data: database.data($0, 2), id: database.data($0, 1))
+                    guard record.message.chatID == chat else { throw VaultError.storage }
+                    if !record.removed { record.removed = true; batch.append(record) }
+                }
+                if previous == cursor { break }
+                for record in batch { try store(record); changed = true }
+            }
+            return changed
+        }
+    }
+
+    var mediaBytes: Int64 {
+        _ = revision
+        return (try? database.number("SELECT coalesce(sum(mediaSize),0) FROM entries WHERE media IS NOT NULL")) ?? 0
+    }
+
+    // Only attachments compete for the media budget. Re-seal the payload without
+    // the evicted reference so existing versions and deletion flags survive.
+    private func trimMedia() throws {
+        guard byteLimit > 0 else { return }
+        var excess = try database.number("SELECT coalesce(sum(mediaSize),0) FROM entries WHERE media IS NOT NULL") - byteLimit
+        while excess > 0 {
+            var batch = [HistoryRecord]()
+            try database.run("SELECT id,payload,mediaSize FROM entries WHERE media IS NOT NULL ORDER BY stamp,rowid LIMIT 64") {
+                guard excess > 0 else { return }
+                var item = try database.open(HistoryRecord.self, data: database.data($0, 1), id: database.data($0))
+                item.media = nil
+                item.mediaHasAudio = nil
+                batch.append(item)
+                excess -= sqlite3_column_int64($0, 2)
+            }
+            guard !batch.isEmpty else { throw VaultError.storage }
+            for item in batch { try store(item) }
+        }
+    }
+
     func setRetention(_ retention: ArchiveSettings.Retention, limit: Int64? = nil) {
         flushPending()
         if let limit { byteLimit = limit }
@@ -373,6 +431,7 @@ final class LocalHistory {
         let cutoff = retention.cutoff(at: now)
         guard cutoff != nil || byteLimit > 0 else { return }
         try? commit {
+            try trimMedia()
             if let cutoff {
                 try database.run("DELETE FROM entries WHERE stamp < ?", [.number(Int64(cutoff.timeIntervalSince1970.rounded(.up)))])
             }
@@ -463,6 +522,7 @@ extension LocalHistory {
             if case .video(_, let audio) = media { record.mediaHasAudio = audio }
             try commit {
                 try store(record, mediaSize: size)
+                try trimMedia()
                 return true
             }
             committed = true

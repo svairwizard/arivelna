@@ -50,6 +50,7 @@ extension View {
 }
 
 extension Color {
+    static let arivelnaBlue = Color(red: 0.075, green: 0.535, blue: 0.88)
     #if os(macOS)
     static let chatBackground = Color(nsColor: .windowBackgroundColor)
     static let incomingBubble = Color(nsColor: .controlBackgroundColor)
@@ -87,5 +88,31 @@ enum PrivateClipboard {
         UIPasteboard.general.setItems([["public.utf8-plain-text": text]],
             options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
         #endif
+    }
+}
+
+struct ConversationBackdrop: View {
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        let dark = scheme == .dark
+        LinearGradient(colors: dark ? [Color(red: 0.075, green: 0.11, blue: 0.16),
+                                      Color(red: 0.095, green: 0.15, blue: 0.20)] :
+                                      [Color(red: 0.87, green: 0.93, blue: 0.97),
+                                       Color(red: 0.83, green: 0.92, blue: 0.88)],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+            .allowsHitTesting(false)
+    }
+}
+
+struct MessageBubble: View {
+    let outgoing: Bool
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        let dark = scheme == .dark
+        let sent = dark ? Color(red: 0.15, green: 0.31, blue: 0.44) : Color(red: 0.87, green: 0.97, blue: 0.81)
+        let received = dark ? Color(red: 0.135, green: 0.19, blue: 0.25) : .white
+        UnevenRoundedRectangle(topLeadingRadius: 17, bottomLeadingRadius: outgoing ? 17 : 5,
+                               bottomTrailingRadius: outgoing ? 5 : 17, topTrailingRadius: 17)
+            .fill(outgoing ? sent : received)
     }
 }

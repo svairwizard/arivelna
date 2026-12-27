@@ -55,13 +55,14 @@ struct StorageScreen: View {
             Section {
                 LabeledContent("На диске", value: bytes(occupied))
                 LabeledContent("Из них копии", value: bytes(account.history.storedBytes))
+                LabeledContent("Фото и видео", value: bytes(account.history.mediaBytes))
                 LabeledContent("Сообщения", value: account.history.count.formatted())
             } header: { Text("Этот аккаунт") } footer: {
                 Text("На диске учитываются сеанс, база Telegram, черновики, локальная история и временные файлы.")
             }
             Section {
-                Picker("Лимит копий", selection: Binding(get: { account.archiveSettings.limitMiB ?? 0 }, set: { value in
-                    if value > 0 && Int64(value) * 1_048_576 < account.history.storedBytes {
+                Picker("Лимит фото и видео", selection: Binding(get: { account.archiveSettings.limitMiB ?? 0 }, set: { value in
+                    if value > 0 && Int64(value) * 1_048_576 < account.history.mediaBytes {
                         pending = value
                         confirm = true
                     } else { change { $0.limitMiB = value } }
@@ -74,15 +75,14 @@ struct StorageScreen: View {
                 Toggle("Хранить открытые фото и видео", isOn: Binding(get: {
                     account.archiveSettings.keepMedia != false
                 }, set: { value in change { $0.keepMedia = value } }))
-                .disabled(account.archiveSettings.scope == .off)
                 if account.history.hasStorageError {
                     Label("Не удалось обновить архив", systemImage: "exclamationmark.triangle")
                 }
             } header: { Text("Локальная история") } footer: {
-                Text("При заполнении удаляются самые старые копии вместе с вложениями. Лимит учитывает зашифрованные записи и очищенные медиа. Индексы и база Telegram занимают дополнительное место. Отключение сохранения не стирает прежние копии.")
+                Text("При заполнении лимита удаляются только старые копии фото и видео. Текст сообщений и правки хранятся до ручной очистки.")
             }
             Section {
-                Picker("Кэш миниатюр", selection: Binding(get: { account.archiveSettings.previewMiB ?? 6 }, set: { value in
+                Picker("Кэш миниатюр", selection: Binding(get: { account.archiveSettings.previewMiB ?? 2 }, set: { value in
                     change { $0.previewMiB = value }
                 })) {
                     ForEach([2, 6, 12, 24], id: \.self) { value in Text("\(value) МиБ").tag(value) }
@@ -105,12 +105,12 @@ struct StorageScreen: View {
             let size = await StorageMeasurement.occupied(account.storageDirectory)
             if !Task.isCancelled { occupied = size }
         }
-        .confirmationDialog("Удалить старые копии сверх лимита?", isPresented: $confirm, titleVisibility: .visible) {
+        .confirmationDialog("Удалить старые фото и видео сверх лимита?", isPresented: $confirm, titleVisibility: .visible) {
             Button("Уменьшить лимит", role: .destructive) {
                 if let pending { change { $0.limitMiB = pending } }
             }
             Button("Отмена", role: .cancel) {}
-        } message: { Text("Отменить очистку локальных копий не получится. Сообщения в Telegram останутся на месте.") }
+        } message: { Text("Текст, правки и отметки об удалении останутся в истории.") }
         .alert("Память и данные", isPresented: isPresent($error)) { Button("ОК", role: .cancel) {} }
             message: { Text(error ?? "") }
     }
