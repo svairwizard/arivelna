@@ -62,6 +62,7 @@ struct HistoryScreen: View {
                                 Text(record.message.date, format: .dateTime.day().month().hour().minute())
                                 if record.removed { Text("Удалено").foregroundStyle(.secondary) }
                                 if !record.versions.isEmpty { Text("Правки \(record.versions.count)") }
+                                else if record.message.edit > 0 { Text("Изменено") }
                             }
                             .font(.caption).foregroundStyle(.secondary)
                         }
@@ -108,7 +109,7 @@ struct HistoryScreen: View {
     }
 }
 
-private struct HistoryRecordScreen: View {
+struct HistoryRecordScreen: View {
     let account: TelegramAccount
     let record: HistoryRecord
     @State private var copy = false
@@ -121,7 +122,7 @@ private struct HistoryRecordScreen: View {
                 if record.media != nil, ["messagePhoto", "messageVideo"].contains(record.message.contentType) {
                     Button("Открыть сохранённую копию", systemImage: "internaldrive") { showMedia = true }
                 }
-                if record.message.canArchive {
+                if !account.sessionEnded && record.message.canArchive {
                     Button("Отправить копию текста", systemImage: "arrowshape.turn.up.right") { copy = true }
                 }
             }
@@ -182,6 +183,92 @@ struct CopyScreen: View {
                 Button("Отмена", role: .cancel) { destination = nil }
             }
             .alert("Отправка копии", isPresented: isPresent($error)) { Button("ОК", role: .cancel) {} } message: { Text(error ?? "") }
+        }
+    }
+}
+
+struct StoredBubble: View {
+    let account: TelegramAccount
+    let record: HistoryRecord
+    let open: () -> Void
+
+    var body: some View {
+        let message = record.message
+        HStack {
+            if message.outgoing { Spacer(minLength: 32) }
+            Button(action: open) {
+                VStack(alignment: .leading, spacing: 5) {
+                    if !message.outgoing, let name = account.people[message.senderID]?.name {
+                        Text(verbatim: name).font(.caption.weight(.semibold)).foregroundStyle(Color.arivelnaBlue)
+                    }
+                    Text(verbatim: message.preview).font(account.preferences.size.font).multilineTextAlignment(.leading)
+                    HStack(spacing: 5) {
+                        if record.removed { Label("Удалено", systemImage: "trash").foregroundStyle(.red) }
+                        if !record.versions.isEmpty || message.edit > 0 { Text("Изменено") }
+                        Text(message.date, format: .dateTime.day().month().hour().minute())
+                        Image(systemName: "chevron.right")
+                    }
+                    .font(.caption2).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(MessageBubble(outgoing: message.outgoing))
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Посмотреть локальную историю сообщения")
+            if !message.outgoing { Spacer(minLength: 32) }
+        }
+    }
+}
+
+struct SavedConversation: View {
+    let account: TelegramAccount
+    let chat: ChatSummary
+    @State private var window = HistoryWindow()
+    @State private var detail: HistoryRecord?
+    @State private var archive = false
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 8) {
+                if window.hasMore {
+                    PageBoundary(cursor: window.records.count) {
+                        window.append(account.history, chatID: chat.id, changesOnly: false)
+                    }
+                }
+                ForEach(window.records.reversed()) { record in
+                    StoredBubble(account: account, record: record) { detail = record }
+                }
+            }
+            .padding(12)
+        }
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .defaultScrollAnchor(.bottom, for: .alignment)
+        .background(ConversationBackdrop())
+        .safeAreaInset(edge: .bottom) {
+            Label("Локальная копия · Только чтение", systemImage: "internaldrive")
+                .font(.callout).frame(maxWidth: .infinity).padding().background(.bar)
+        }
+        .navigationTitle(chat.title)
+        .inlineTitle()
+        .toolbar {
+            Button("Локальная история", systemImage: "clock.arrow.circlepath") { archive = true }
+        }
+        .onChange(of: account.history.revision, initial: true) { _, _ in
+            window.reload(account.history, chatID: chat.id, changesOnly: false)
+        }
+        .clientSheet(item: $detail) { StoredDetail(account: account, record: $0) }
+        .clientSheet(isPresented: $archive) { HistoryScreen(account: account, chatID: chat.id) }
+    }
+}
+
+struct StoredDetail: View {
+    @Environment(\.dismiss) private var dismiss
+    let account: TelegramAccount
+    let record: HistoryRecord
+    var body: some View {
+        NavigationStack {
+            HistoryRecordScreen(account: account, record: record)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
         }
     }
 }

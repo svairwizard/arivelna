@@ -45,7 +45,11 @@ struct ChatPreferences: Codable, Equatable {
             let left = order[a.id] ?? Int.max
             let right = order[b.id] ?? Int.max
             if left != right { return left < right }
-            return (max(a.order, a.archivedOrder), a.id) > (max(b.order, b.archivedOrder), b.id)
+            func rank(_ room: ChatSummary) -> Int64 {
+                if room.localOnly == true { return min(Int64(Int32.max), max(0, room.lastDate ?? 0)) << 32 }
+                return max(room.order, room.archivedOrder)
+            }
+            return (rank(a), a.id) > (rank(b), b.id)
         }
     }
 }

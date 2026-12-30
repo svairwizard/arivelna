@@ -62,7 +62,8 @@ struct SessionDiagnostics: Codable, Equatable {
     let unconfirmed: Bool?
     let platformMismatch: Bool?
     let elapsedSeconds: Int?
-    let code: String?
+    var code: String?
+    var disconnectedAt: Date?
 
     init(session: ActiveSession?, code: String?, now: Date = .now) {
         unconfirmed = session?.unconfirmed
@@ -133,6 +134,10 @@ struct ChatSummary: Identifiable, Hashable, Codable {
     var markedUnread = false
     var preview = ""
     var lastDate: Int64?
+    var lastID: Int64?
+    var lastReadInbox: Int64?
+    var lastReadOutbox: Int64?
+    var localOnly: Bool?
     var mutedUntil: Int64?
     var isMuted: Bool { (mutedUntil ?? 0) > Int64(Date.now.timeIntervalSince1970) }
     var isGroup: Bool { type == "chatTypeBasicGroup" || type == "chatTypeSupergroup" }
@@ -163,12 +168,15 @@ struct ChatSummary: Identifiable, Hashable, Codable {
             listedInArchive = true
         }
         unread = raw.int("unread_count")
+        lastReadInbox = raw.int("last_read_inbox_message_id")
+        lastReadOutbox = raw.int("last_read_outbox_message_id")
         markedUnread = raw.bool("is_marked_as_unread")
         let keyboardID = raw.int("reply_markup_message_id")
         replyKeyboardMessageID = keyboardID > 0 ? keyboardID : nil
         let message = raw.object("last_message")
         updateMute(raw.object("notification_settings"))
         if !message.isEmpty {
+            lastID = message.int("id")
             preview = ChatMessage(message, chat: self).preview
             lastDate = message.int("date")
         }
@@ -301,6 +309,10 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     var thumbnail: MessageThumbnail?
     var attachment: DisplayMedia?
     var voice: VoiceNote?
+    func profileID(in chat: ChatSummary) -> Int64? {
+        chat.id == chatID && chat.isGroup && !chat.isChannel && senderID > 0 && !outgoing ? senderID : nil
+    }
+
     var canReact: Bool { id > 0 && !ephemeral && !pending && !failed && chatID != 0 }
 
     private enum CodingKeys: String, CodingKey {
@@ -311,7 +323,8 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     init(_ raw: TDObject, chat: ChatSummary?) {
         id = raw.int("id")
         chatID = raw.int("chat_id")
-        senderID = raw.object("sender_id").int("user_id")
+        let sender = raw.object("sender_id")
+        senderID = sender.type == "messageSenderChat" ? 0 : sender.int("user_id")
         outgoing = raw.bool("is_outgoing")
         timestamp = raw.int("date")
         edit = raw.int("edit_date")

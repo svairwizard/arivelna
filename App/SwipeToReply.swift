@@ -48,7 +48,7 @@ enum ReplySwipe {
     }
 
     static func isLeftward(_ translation: CGSize) -> Bool {
-        -translation.width > abs(translation.height) * 1.5
+        -translation.width > abs(translation.height) * 2
     }
 }
 

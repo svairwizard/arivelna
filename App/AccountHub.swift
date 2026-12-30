@@ -228,12 +228,23 @@ final class AccountHub {
         // Keep the selected chat responsive while restoring a long account list.
         startSessions = Task { [weak self] in
             guard let self else { return }
+            var preceding = selected
             for profile in profiles {
                 guard !Task.isCancelled, foreground, syncAll else { break }
-                guard profile.id != selectedID, byID[profile.id] === profile else { continue }
+                guard profile.id != selectedID, byID[profile.id] === profile, !profile.ended else { continue }
+                // Bound startup contention. A stuck transport must not block other accounts.
+                if let session = preceding, session.isConnectedForUI, !session.sessionEnded {
+                    for _ in 0..<20 {
+                        if session.transportReady || session.error != nil || !session.isConnectedForUI { break }
+                        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                    }
+                }
+                guard !Task.isCancelled, foreground, syncAll, byID[profile.id] === profile else { continue }
+                if profile.id == selectedID { continue }
                 do { try load(profile) }
                 catch { self.error = error.localizedDescription; continue }
                 profile.session?.setForeground(true)
+                preceding = profile.session
                 await Task.yield()
             }
         }

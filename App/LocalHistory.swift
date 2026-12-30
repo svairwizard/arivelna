@@ -112,6 +112,10 @@ private struct ArchiveContents: Codable {
 final class LocalHistory {
     private let directory: URL
     private let database: ArchiveDatabase
+    @ObservationIgnored private var copies: [Int64: ChatSummary]?
+    @ObservationIgnored private var dirtyRooms = Set<Int64>()
+    @ObservationIgnored private var reading = [Int64: ReadProgress]()
+    private(set) var readRevision: UInt64 = 0
     private let key: Data
     @ObservationIgnored private var pending = [(ChatSummary, ChatMessage)]()
     @ObservationIgnored private var batchTask: Task<Void, Never>?
@@ -207,7 +211,8 @@ final class LocalHistory {
     private func store(_ record: HistoryRecord, mediaSize: Int64? = nil) throws {
         let message = record.message
         let key = recordID(message.chatID, message.id)
-        let changed = record.removed || !record.versions.isEmpty
+        let changed = record.removed || message.edit > 0 || !record.versions.isEmpty
+        if copies != nil { dirtyRooms.insert(message.chatID) }
         let bytes = try database.seal(record, id: key)
         try database.run("""
             INSERT INTO entries(id,room,stamp,changed,payload,media,mediaSize)
@@ -335,6 +340,7 @@ final class LocalHistory {
             if message.storable {
                 try update(message, identity: identity, record: record)
             } else {
+                dirtyRooms.insert(chat)
                 try database.run("DELETE FROM entries WHERE id=?", [.bytes(recordID(chat, id))])
             }
             return true
@@ -359,6 +365,7 @@ final class LocalHistory {
     func forgetMessages(chat: Int64, ids: Set<Int64>) throws {
         flushPending()
         try commit {
+            dirtyRooms.insert(chat)
             for id in ids { try database.run("DELETE FROM entries WHERE id=?", [.bytes(recordID(chat, id))]) }
             return !ids.isEmpty
         }
@@ -433,6 +440,7 @@ final class LocalHistory {
         try? commit {
             try trimMedia()
             if let cutoff {
+                copies = nil
                 try database.run("DELETE FROM entries WHERE stamp < ?", [.number(Int64(cutoff.timeIntervalSince1970.rounded(.up)))])
             }
             return true
@@ -450,6 +458,8 @@ final class LocalHistory {
             return true
         }
         contents = next
+        copies = nil
+        dirtyRooms.removeAll()
     }
 
 }
@@ -535,5 +545,148 @@ extension LocalHistory {
               try read(record.message.chatID, record.id)?.media == name else { throw VaultError.storage }
         return try await CleanAttachment.load(from: directory.appending(path: name), key: key,
                                               binding: database.index(name), audio: record.mediaHasAudio)
+    }
+}
+
+// The Telegram read cursor and the on-device cursor advance independently.
+private struct ReadProgress: Codable, Equatable {
+    struct Mark: Codable, Equatable {
+        var through: Int64 = 0
+        var deducted: Int64 = 0
+
+        func count(_ total: Int64, server: Int64, latest: Int64) -> Int64 {
+            guard through > server else { return total }
+            if latest > 0 && latest <= through { return 0 }
+            return max(0, total - deducted)
+        }
+    }
+
+    var chat = Mark()
+    var topics = [Int64: Mark]()
+    var topicCredit: Int64 = 0
+
+    func unread(_ room: ChatSummary, topic: ForumTopic?) -> Int64 {
+        if let topic {
+            let mark = topics[topic.id] ?? Mark()
+            if chat.through >= topic.lastID, topic.lastID > 0 { return 0 }
+            return mark.count(topic.unread, server: topic.readInbox, latest: topic.lastID)
+        }
+        let count = chat.count(room.unread, server: room.lastReadInbox ?? 0, latest: room.lastID ?? 0)
+        return max(0, count - topicCredit)
+    }
+}
+
+extension LocalHistory {
+    private func progress(_ chat: Int64) -> ReadProgress {
+        if let value = reading[chat] { return value }
+        var result = ReadProgress()
+        let key = database.index("read/\(chat)")
+        do {
+            try database.run("SELECT payload FROM reading WHERE room=?", [.bytes(key)]) {
+                result = try database.open(ReadProgress.self, data: database.data($0), id: key)
+            }
+            reading[chat] = result
+        } catch { hasStorageError = true }
+        return result
+    }
+
+    func unread(_ room: ChatSummary, topic: ForumTopic? = nil) -> Int64 {
+        _ = readRevision
+        guard (topic?.unread ?? room.unread) > 0 else { return 0 }
+        return progress(room.id).unread(room, topic: topic)
+    }
+
+    func markSeen(_ room: ChatSummary, through id: Int64, remaining: Int64, topic: ForumTopic? = nil) {
+        guard id > 0, !room.isSecret, room.localOnly != true else { return }
+        let old = progress(room.id)
+        var next = old
+        if let topic {
+            guard id >= (old.topics[topic.id]?.through ?? 0) else { return }
+            let delta = max(0, old.unread(room, topic: topic) - remaining)
+            next.topics[topic.id] = .init(through: id, deducted: max(0, topic.unread - remaining))
+            next.topicCredit = min(room.unread, old.topicCredit + delta)
+        } else {
+            guard id >= old.chat.through else { return }
+            next.chat = .init(through: id, deducted: max(0, room.unread - remaining))
+            next.topicCredit = 0
+            next.topics = next.topics.filter { $0.value.through > id }
+        }
+        guard next != old else { return }
+        saveProgress(next, in: room)
+    }
+
+    func inboxChanged(_ room: ChatSummary) {
+        let old = progress(room.id)
+        var next = old
+        // Reads on another device can shrink the part of the server count seen here.
+        if (room.lastReadInbox ?? 0) >= old.chat.through || room.unread == 0 {
+            next.chat.deducted = 0
+        } else {
+            next.chat.deducted = min(room.unread, old.chat.deducted)
+        }
+        next.topicCredit = min(old.topicCredit, max(0, room.unread - next.chat.deducted))
+        if next != old { saveProgress(next, in: room) }
+    }
+
+    private func saveProgress(_ next: ReadProgress, in room: ChatSummary) {
+        let key = database.index("read/\(room.id)")
+        do {
+            let payload = try database.seal(next, id: key)
+            try database.run("INSERT OR REPLACE INTO reading VALUES(?,?)", [.bytes(key), .bytes(payload)])
+            reading[room.id] = next
+            readRevision &+= 1
+        } catch { hasStorageError = true }
+    }
+
+    // One encrypted row per room on first access, then refresh just the affected rooms.
+    func localCopies(excluding live: [Int64: ChatSummary]) -> [ChatSummary] {
+        _ = revision
+        func summary(_ row: HistoryRecord) -> ChatSummary {
+            let message = row.message
+            var chat = ChatSummary(td("chat", ["id": message.chatID, "title": row.chatTitle]))
+            chat.localOnly = true
+            chat.lastDate = message.timestamp
+            chat.lastID = message.id
+            chat.preview = (row.removed ? "Удалено · " : "") + String(message.preview.prefix(160))
+            return chat
+        }
+        if copies == nil {
+            var result = [Int64: ChatSummary]()
+            do {
+                try database.run("""
+                    SELECT id,payload FROM entries WHERE rowid IN
+                    (SELECT (SELECT rowid FROM entries e WHERE e.room=r.room ORDER BY stamp DESC,rowid DESC LIMIT 1)
+                     FROM (SELECT DISTINCT room FROM entries) r)
+                    """) {
+                    let row = try database.open(HistoryRecord.self, data: database.data($0, 1), id: database.data($0))
+                    result[row.message.chatID] = summary(row)
+                }
+                copies = result
+            } catch { hasStorageError = true }
+        } else {
+            for id in dirtyRooms {
+                copies?[id] = items(in: id, limit: 1).first.map(summary)
+            }
+        }
+        dirtyRooms.removeAll()
+        return (copies ?? [:]).values.filter { copy in
+            guard let room = live[copy.id] else { return copy.id > 0 }
+            return !room.isListed && !room.isSecret && (room.type == "chatTypePrivate" || room.lastDate == nil)
+        }
+    }
+
+    func timelineChanges(in chat: Int64, since stamp: Int64, topic: Int64?) -> [Int64: HistoryRecord] {
+        var output = [Int64: HistoryRecord]()
+        do {
+            try database.run("""
+                SELECT id,payload FROM entries WHERE room=? AND changed=1 AND stamp>=?
+                ORDER BY stamp DESC,rowid DESC LIMIT 400
+                """, [roomID(chat), .number(stamp)]) {
+                let row = try database.open(HistoryRecord.self, data: database.data($0, 1), id: database.data($0))
+                guard row.message.chatID == chat else { throw VaultError.storage }
+                if topic == nil || row.message.topic?.forumID == topic { output[row.id] = row }
+            }
+        } catch { hasStorageError = true }
+        return output
     }
 }

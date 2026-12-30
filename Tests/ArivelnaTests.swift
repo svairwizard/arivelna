@@ -25,7 +25,7 @@ final class ArivelnaTests: XCTestCase {
         XCTAssertEqual(profile.model, "Mac")
         XCTAssertTrue(profile.system.hasPrefix("macOS "))
         #else
-        XCTAssertEqual(profile.parameters["device_model"] as? String, "iPhone 14 Pro Max")
+        XCTAssertEqual(profile.parameters["device_model"] as? String, "iPhone")
         #endif
         XCTAssertEqual(profile.parameters["application_version"] as? String, "Arivelna 0.1.0")
         XCTAssertEqual(Set(profile.parameters.keys), ["device_model", "system_version", "application_version", "system_language_code"])

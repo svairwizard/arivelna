@@ -306,6 +306,7 @@ struct DeviceProfileSheet: View {
 
 struct LoginScreen: View {
     var account: TelegramAccount
+    @State private var showArchive = false
     @State private var input = ""
     @State private var busy = false
     @State private var error: String?
@@ -317,6 +318,9 @@ struct LoginScreen: View {
                 case "sessionEnded":
                     Label("Telegram завершил эту сессию.", systemImage: "exclamationmark.shield")
                     if let info = account.settings.lastDisconnect {
+                        if let date = info.disconnectedAt {
+                            LabeledContent("Отключение", value: date.formatted(date: .abbreviated, time: .standard))
+                        }
                         if let elapsed = info.elapsedSeconds {
                             LabeledContent("Время с момента входа", value: Duration.seconds(elapsed).formatted(.units(allowed: [.hours, .minutes, .seconds])))
                         }
@@ -324,6 +328,9 @@ struct LoginScreen: View {
                         else { Text("Telegram не передал точную причину отключения клиенту.").font(.footnote) }
                         if info.unconfirmed == true { Text("При последней проверке сессия ожидала подтверждения.") }
                         if info.platformMismatch == true { Text("При последней проверке Telegram указал Android для \(ClientPlatform.device). Проверьте настройки приложения на my.telegram.org.") }
+                    }
+                    if account.history.count > 0 {
+                        Button("Открыть локальную историю", systemImage: "clock.arrow.circlepath") { showArchive = true }
                     }
                     Text("Проверьте раздел «Устройства» в официальном Telegram. Если отключение было ошибочным, сообщите об этом через уведомление Telegram или обратитесь в поддержку.")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -390,6 +397,7 @@ struct LoginScreen: View {
                 .disabled(busy || !account.transportReady)
             }
         }
+        .clientSheet(isPresented: $showArchive) { HistoryScreen(account: account) }
         .onChange(of: account.authorization) { _, _ in input = ""; error = nil }
     }
 

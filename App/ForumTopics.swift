@@ -7,6 +7,8 @@ struct ForumTopic: Identifiable, Hashable {
     let unread: Int64
     let color: Int64
     let pinned: Bool
+    let lastID: Int64
+    let readInbox: Int64
 
     init?(_ raw: TDObject, chatID: Int64) {
         let info = raw.object("info")
@@ -18,6 +20,8 @@ struct ForumTopic: Identifiable, Hashable {
         unread = raw.int("unread_count")
         closed = info.bool("is_closed")
         pinned = raw.bool("is_pinned")
+        lastID = raw.object("last_message").int("id")
+        readInbox = raw.int("last_read_inbox_message_id")
     }
 
     var tint: Color {
@@ -35,6 +39,12 @@ struct ForumTopic: Identifiable, Hashable {
         }
         fields["only_local"] = false
         return td("getChatHistory", fields)
+    }
+
+    static func newer(chat: Int64, topic: Int64?, after cursor: Int64, count: Int) -> TDObject {
+        var request = history(chat: chat, topic: topic, cursor: cursor, count: count)
+        request["offset"] = -count
+        return request
     }
 
     static func destination(chat: Int64, topic: Int64?, reply: ReplyTarget?) throws -> TDObject {
@@ -98,7 +108,8 @@ struct TopicPicker: View {
                             Text(topic.name).lineLimit(2)
                             if topic.pinned { Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary) }
                             Spacer()
-                            if topic.unread > 0 { UnreadBadge(count: topic.unread, muted: false) }
+                            let count = account.history.unread(chat, topic: topic)
+                            if count > 0 { UnreadBadge(count: count, muted: false) }
                             if selected?.id == topic.id { Image(systemName: "checkmark").foregroundStyle(Color.arivelnaBlue) }
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain)

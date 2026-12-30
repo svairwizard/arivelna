@@ -11,16 +11,25 @@ struct DeviceProfile: Codable, Equatable {
         return "macOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
     }()
     #else
-    var model = "iPhone 14 Pro Max"
-    var system = "iOS 26.6"
+    var model = "iPhone"
+    var system: String = {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        return "iOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+    }()
     #endif
     var client = "Arivelna 0.1.0"
     var language = "ru"
 
     mutating func updateLegacyClientName() -> Bool {
-        guard ["QuietGram 0.1.0", "Xgram 0.1.0", "arivelna 0.1.0"].contains(client) else { return false }
-        client = Self().client
-        return true
+        let previous = self
+        if ["QuietGram 0.1.0", "Xgram 0.1.0", "arivelna 0.1.0"].contains(client) { client = Self().client }
+        #if os(iOS)
+        if model == "iPhone 14 Pro Max", system == "iOS 26.6", client == Self().client {
+            model = Self().model
+            system = Self().system
+        }
+        #endif
+        return previous != self
     }
 
     var valid: Bool {

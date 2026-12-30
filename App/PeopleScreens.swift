@@ -254,7 +254,12 @@ struct InterlocutorProfileScreen: View {
                         if let detail = details {
                             if let birthday = detail.birthdayLabel { LabeledContent("День рождения", value: birthday) }
                             if detail.groupsInCommon > 0 { LabeledContent("Общие группы", value: detail.groupsInCommon.formatted()) }
-                            if detail.rating > 0 { LabeledContent("Рейтинг", value: detail.rating.formatted()) }
+                            if detail.rating != 0 {
+                                DisclosureGroup("Уровень Telegram Stars · \(detail.rating)") {
+                                    Text("Зависит от операций со звёздами. Подарки и платные сообщения повышают уровень, возвраты могут его снизить. Уровень не гарантирует надёжность человека.")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                }
+                            }
                             if detail.restrictsVoiceNotes { Text("Приём голосовых ограничен") }
                             if detail.usesUnofficialApp { Text("Telegram отмечает использование стороннего клиента") }
                         }

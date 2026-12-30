@@ -209,6 +209,10 @@ final class TDTransport {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? TDObject,
               let client = Int32(exactly: object.int("@client_id")) else { return }
         let tag = object.string("@extra")
+        // A terminal error can race the logout update or arrive after a request timed out.
+        if object.type == "error", !tag.isEmpty, SessionDiagnostics.knownCode(object.string("message")) != nil {
+            handlers[client]?(object)
+        }
         if !tag.isEmpty {
             guard pending[tag]?.client == client else { return }
             if object.type == "error" {

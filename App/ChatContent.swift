@@ -137,6 +137,11 @@ enum HistoryPage {
         return true
     }
 
+    static func newer(_ raw: [TDObject], chat: ChatSummary, after cursor: Int64, count: Int) -> [ChatMessage] {
+        let page = decode(raw, chat: chat, before: 0, count: raw.count)
+        return Array(page.filter { $0.id > cursor }.sorted { $0.id < $1.id }.prefix(count))
+    }
+
     static func decode(_ raw: [TDObject], chat: ChatSummary, before cursor: Int64, count: Int) -> [ChatMessage] {
         var seen = Set<Int64>()
         return raw.filter {

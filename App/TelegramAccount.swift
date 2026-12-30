@@ -102,6 +102,7 @@ final class TelegramAccount: Identifiable {
     @ObservationIgnored private var loginDate: Date?
     @ObservationIgnored private var sessionErrorCode: String?
     @ObservationIgnored private var needsSessionCheck = false
+    @ObservationIgnored private var profileRequest: UUID?
     private var offlineTask: Task<Void, Never>?
     private var client: Int32?
     private var proxy: MTProtoProxy?
@@ -598,8 +599,28 @@ final class TelegramAccount: Identifiable {
         return HistoryPage.decode(raw.objects("messages"), chat: chats[chat.id] ?? chat, before: cursor, count: count)
     }
 
+    func loadNewer(_ chat: ChatSummary, after cursor: Int64, owner: UUID) async throws {
+        guard currentOwner == owner, currentChatID == chat.id, awayFromLatest,
+              messages.last?.id == cursor else { return }
+        let token = UUID()
+        historyRequest = token
+        defer { if historyRequest == token { historyRequest = nil } }
+        let requestBody = ForumTopic.newer(chat: chat.id, topic: currentTopicID, after: cursor, count: 40)
+        let raw = try await request(requestBody)
+        try Task.checkCancellation()
+        guard historyRequest == token, currentOwner == owner, messages.last?.id == cursor else { return }
+        guard raw.type == "messages" else { throw ClientError.invalidResponse }
+        let live = chats[chat.id] ?? chat
+        let page = HistoryPage.newer(raw.objects("messages"), chat: live, after: cursor, count: 40)
+        if archives(live) { history.ingest(page, chat: live) }
+        merge(page)
+        if messages.last?.id == cursor || (currentTopicID == nil && messages.last?.id == live.lastID) {
+            awayFromLatest = false
+        }
+    }
+
     func loadHistory(_ chat: ChatSummary, before: Int64) async throws {
-        guard historyRequest == nil, currentChatID == chat.id else { return }
+        guard currentChatID == chat.id, before == 0 || messages.first?.id == before else { return }
         let token = UUID()
         historyRequest = token
         defer { if historyRequest == token { historyRequest = nil } }
@@ -618,7 +639,7 @@ final class TelegramAccount: Identifiable {
             cursor = oldest
         }
         guard historyRequest == token else { return }
-        if before == 0 && awayFromLatest && !batch.isEmpty {
+        if before == 0 && awayFromLatest {
             messages = []
             awayFromLatest = false
         }
@@ -1125,8 +1146,13 @@ final class TelegramAccount: Identifiable {
                 }
             }
         }
+        guard me == nil, profileRequest == nil else { return }
+        let token = UUID()
+        profileRequest = token
         Task { [weak self] in
-            guard let self, let user = try? await self.request(td("getMe")), self.isReady else { return }
+            guard let self else { return }
+            defer { if profileRequest == token { profileRequest = nil } }
+            guard let user = try? await self.request(td("getMe")), self.isReady, profileRequest == token else { return }
             self.myUserID = user.int("id")
             self.rememberUser(user)
         }
@@ -1185,7 +1211,7 @@ final class TelegramAccount: Identifiable {
         }
         let raw = try await request(td("sendMessage", fields))
         let message = ChatMessage(raw, chat: chats[chatID])
-        if message.chatID == currentChatID { merge([message]) }
+        if message.chatID == currentChatID && !awayFromLatest { merge([message]) }
         if let room = chats[chatID], archives(room) { history.ingest([message], chat: room) }
         if message.failed {
             throw TelegramError(raw.object("sending_state").object("error"))
@@ -1197,14 +1223,7 @@ final class TelegramAccount: Identifiable {
         guard let client, !sessionEnded, isConnectedForUI, transportReady, !closeInProgress else {
             throw ClientError.unavailable
         }
-        do {
-            return try await TDTransport.shared.ask(client, body, seconds: seconds)
-        } catch let failure as TelegramError {
-            if self.client == client, let reason = SessionDiagnostics.knownCode(failure.token) {
-                sessionErrorCode = reason
-            }
-            throw failure
-        }
+        return try await TDTransport.shared.ask(client, body, seconds: seconds)
     }
 
     private func post(_ body: TDObject) {
@@ -1223,6 +1242,13 @@ final class TelegramAccount: Identifiable {
     func update(_ object: TDObject) {
         let chat = object.int("chat_id")
         switch object.type {
+        case "error":
+            guard !eraseOnClose, let reason = SessionDiagnostics.knownCode(object.string("message")) else { return }
+            sessionErrorCode = reason
+            if sessionEnded, settings.lastDisconnect?.code == nil {
+                settings.lastDisconnect?.code = reason
+                try? LocalVault.save(settings, name: "settings.\(id.uuidString)")
+            }
         case "updateAuthorizationState":
             onAuthorization(object.object("authorization_state"))
         case "updateConnectionState":
@@ -1257,11 +1283,18 @@ final class TelegramAccount: Identifiable {
         case "updateChatPosition":
             chats[chat]?.setPosition(object.object("position"))
         case "updateChatAddedToList", "updateChatRemovedFromList":
+            if object.type == "updateChatRemovedFromList", object.object("chat_list").type == "chatListMain" {
+                chats[chat]?.order = 0
+            }
             if object.object("chat_list").type == "chatListArchive" {
                 chats[chat]?.listedInArchive = object.type == "updateChatAddedToList"
             }
         case "updateChatReadInbox":
             chats[chat]?.unread = object.int("unread_count")
+            chats[chat]?.lastReadInbox = object.int("last_read_inbox_message_id")
+            if let room = chats[chat] { history.inboxChanged(room) }
+        case "updateChatReadOutbox":
+            chats[chat]?.lastReadOutbox = object.int("last_read_outbox_message_id")
         case "updateChatReplyMarkup":
             let id = object.object("reply_markup_message").int("id")
             chats[chat]?.replyKeyboardMessageID = id > 0 ? id : nil
@@ -1293,6 +1326,8 @@ final class TelegramAccount: Identifiable {
             for position in object.objects("positions") { summary.setPosition(position) }
             let value = object.object("last_message")
             summary.lastDate = value.isEmpty ? nil : value.int("date")
+            summary.lastID = value.isEmpty ? nil : value.int("id")
+            if value.isEmpty { history.flushPending() }
             let last = value.isEmpty ? nil : ChatMessage(value, chat: summary)
             summary.preview = last?.preview ?? ""
             if let last, archives(summary) { history.enqueue(last, chat: summary) }
@@ -1334,7 +1369,7 @@ final class TelegramAccount: Identifiable {
             if chats[chat]?.autoDelete ?? 0 == 0, archiveSettings.includes(chat) { history.edited(chat: chat, id: id, content: content, edit: edit) }
         case "updateDeleteMessages":
             invalidatePage(chat)
-            let ids = (object["message_ids"] as? [NSNumber] ?? []).map(\.int64Value)
+            let ids = object.ids("message_ids")
             if object.bool("from_cache") { return }
             if chat == currentChatID {
                 historyRequest = nil
@@ -1398,6 +1433,7 @@ final class TelegramAccount: Identifiable {
             var update = settings
             update.sessionEnded = true
             update.lastDisconnect = SessionDiagnostics(previous: lastSessionCheck, loginDate: loginDate, code: sessionErrorCode)
+            update.lastDisconnect?.disconnectedAt = Date()
             settings = update
             try? LocalVault.save(update, name: "settings.\(id.uuidString)")
             isRestarting = false
@@ -1410,6 +1446,7 @@ final class TelegramAccount: Identifiable {
             loginDate = nil
             lastSessionCheck = nil
             sessionErrorCode = nil
+            profileRequest = nil
             client = nil
             closeInProgress = false
             transportReady = false
@@ -1537,6 +1574,7 @@ extension TelegramAccount {
                 if plan.target != .leave {
                     chats[id]?.preview = ""
                     chats[id]?.lastDate = nil
+                    chats[id]?.lastID = nil
                     chats[id]?.unread = 0
                     drafts.clear(chatID: id)
                     if let archiveBoundary { try history.markRemoved(in: id, through: archiveBoundary) }

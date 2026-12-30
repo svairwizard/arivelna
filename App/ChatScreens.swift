@@ -46,17 +46,27 @@ struct ChatListScreen: View {
 
     private var chats: [ChatSummary] {
         let term = self.term
-        let candidates = account.chats.values.filter { item in
+        var candidates = account.chats.values.filter { item in
             if term.isEmpty { return archived ? item.inArchive : item.order != 0 && !item.inArchive }
             guard item.order != 0 || item.inArchive || account.people[item.peerID]?.isContact == true else { return false }
             return (item.isSaved(by: account.myUserID) && "Избранное".localizedCaseInsensitiveContains(term)) || item.title.localizedCaseInsensitiveContains(term) ||
                 account.username(of: item)?.localizedCaseInsensitiveContains(term) == true
         }
+        if !archived || !term.isEmpty {
+            let copies = account.history.localCopies(excluding: account.chats).filter {
+                term.isEmpty || $0.title.localizedCaseInsensitiveContains(term)
+            }
+            if !copies.isEmpty {
+                let ids = Set(copies.map(\.id))
+                candidates.removeAll { ids.contains($0.id) }
+                candidates += copies
+            }
+        }
         let sorted = account.preferences.ordered(candidates)
         guard !term.isEmpty else { return sorted }
         let matches = ChatSearch.merge([sorted, knownSearch, account.preferences.globalSearch ? publicSearch : []],
                                        term: term, username: account.username)
-        return matches.map { (account.chats[$0.id] ?? $0).presented(for: account.myUserID) }
+        return matches.map { $0.localOnly == true ? $0 : (account.chats[$0.id] ?? $0).presented(for: account.myUserID) }
     }
 
     var body: some View {
@@ -64,8 +74,9 @@ struct ChatListScreen: View {
         let context = ListContext(archived: archived, browsing: query.isEmpty, connected: account.isConnectedForUI,
                                   ready: account.connection == "connectionStateReady")
         let rows = pastedURL == nil ? chats : []
-        let prefetchID = query.isEmpty && rows.count > 6 ? rows[rows.count - 6].id : nil
-        let upcoming = query.isEmpty && account.preferences.preload ? Array(rows.prefix(RecentPages.limit).map(\.id)) : []
+        let listed = rows.filter { $0.localOnly != true }
+        let prefetchID = query.isEmpty && listed.count > 6 ? listed[listed.count - 6].id : nil
+        let upcoming = query.isEmpty && account.preferences.preload ? Array(listed.prefix(RecentPages.limit).map(\.id)) : []
         List {
             if query.isEmpty {
                 Button { archived.toggle() } label: {
@@ -420,7 +431,10 @@ struct ChatListRow: View {
                     }
                 }
                 HStack(spacing: 6) {
-                    if searching, let handle = account.username(of: chat) {
+                    if chat.localOnly == true {
+                        Label("Локальная копия", systemImage: "internaldrive").lineLimit(1)
+                        if account.preferences.previews { Text(verbatim: chat.preview).lineLimit(1) }
+                    } else if searching, let handle = account.username(of: chat) {
                         Text("@\(handle)").lineLimit(1)
                     } else if account.preferences.previews {
                         if !draft.isEmpty { Text("Черновик").fontWeight(.medium).foregroundStyle(.red) }
@@ -432,7 +446,10 @@ struct ChatListRow: View {
                             .accessibilityLabel("Закреплено")
                     }
                     if showUnread && chat.hasUnread {
-                        UnreadBadge(count: chat.unread, muted: chat.isMuted)
+                        let count = account.history.unread(chat)
+                        if count > 0 || chat.markedUnread {
+                            UnreadBadge(count: count, muted: chat.isMuted)
+                        }
                     }
                 }
                 .font(.subheadline).foregroundStyle(.secondary)
@@ -453,6 +470,15 @@ struct ChatScreen: View {
 
     var body: some View {
         let chat = account.chats[initialChat.id] ?? initialChat
+        if !chat.isListed && (initialChat.localOnly == true ||
+            (initialChat.isListed && (chat.lastDate == nil || chat.type == "chatTypePrivate"))) {
+            SavedConversation(account: account, chat: chat)
+        } else {
+            liveConversation(chat)
+        }
+    }
+
+    private func liveConversation(_ chat: ChatSummary) -> some View {
         ConversationView(account: account, initialChat: initialChat,
                          linkedMessageID: topic == nil ? linkedMessageID : nil, onRemoved: onRemoved, topic: topic)
             .id(topic?.id)
@@ -517,7 +543,26 @@ private struct ConversationView: View {
     @State private var usingBotButton = false
     @State private var loadingOlder = false
     @State private var nearStart = false
-    @State private var topID: Int64?
+    @State private var position = ScrollPosition(idType: Int64.self)
+    @State private var nearEnd = false
+    @State private var visibleID: Int64?
+    @State private var scrolling = false
+    @State private var jumping = false
+    @State private var pagingFrom: Int64?
+    @State private var changes = [Int64: HistoryRecord]()
+    @State private var storedDetail: HistoryRecord?
+    private struct ReadTrigger: Equatable { let id: Int64?; let unread: Int64; let latest: Int64? }
+    private struct ChangeTrigger: Equatable { let revision: UInt64; let first: Int64?; let loading: Bool }
+    private struct TimelineEdges: Equatable {
+        let nearStart: Bool
+        let nearEnd: Bool
+        let atBottom: Bool
+        init(start: Bool, end: CGFloat, ready: Bool) {
+            nearStart = ready && start
+            nearEnd = ready && end < 420
+            atBottom = !ready || end < 70
+        }
+    }
     @State private var nearBottom = true
     @State private var media: MediaSource?
     @State private var reactionTarget: ChatMessage?
@@ -681,14 +726,30 @@ private struct ConversationView: View {
         else { error = "За один раз можно выбрать до 100 сообщений." }
     }
 
-    private func olderCursor(_ messages: [ChatMessage]) -> Int64? {
-        guard nearStart, !loading, account.hasOlder, account.isConnectedForUI else { return nil }
-        return messages.first?.id
+    private enum Direction: Equatable { case older(Int64), newer(Int64) }
+
+    private func page(_ live: [ChatMessage]) -> Direction? {
+        guard !loading, !jumping, account.isConnectedForUI else { return nil }
+        if nearEnd, account.awayFromLatest, let id = live.last?.id { return .newer(id) }
+        if nearStart, account.hasOlder, let id = live.first?.id { return .older(id) }
+        return nil
+    }
+
+    private func readPosition(_ live: [ChatMessage]) -> Int64? {
+        guard !loading, !account.awayFromLatest, hub.foreground, hub.selectedID == account.id,
+              !scrolling, profile == nil, !history, !searching, media == nil, storedDetail == nil, selected.isEmpty,
+              let id = visibleID, let last = live.last, id <= last.id else { return nil }
+        guard !last.pending, !last.failed else { return nil }
+        if topic == nil, let latest = chat.lastID, latest > last.id { return nil }
+        return id
     }
 
     private var timeline: some View {
-        let messages = account.currentChatID == chat.id && account.currentTopicID == topic?.id ? account.messages : []
-        let visibleHistory = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) })
+        let active = account.currentChatID == chat.id && account.currentTopicID == topic?.id
+        let live = active ? account.messages : []
+        let deleted = changes.values.filter { $0.removed && (!account.awayFromLatest || $0.id <= (live.last?.id ?? 0)) }
+        let visibleHistory = Dictionary(uniqueKeysWithValues: live.map { ($0.id, $0) })
+        let messages = deleted.isEmpty ? live : (live + deleted.filter { visibleHistory[$0.id] == nil }.map(\.message)).sorted { $0.id < $1.id }
         let dateHeaders = ChatDates.headers(messages)
         return ScrollViewReader { reader in
             ScrollView {
@@ -696,44 +757,49 @@ private struct ConversationView: View {
                     if loading && messages.isEmpty { ProgressView().frame(maxWidth: .infinity) }
                     ForEach(messages) { message in
                         let original = message.reply?.sameChatMessageID.flatMap { visibleHistory[$0] }
-                        if let day = dateHeaders[message.id] {
-                            Text(day, format: .dateTime.day().month(.wide).year())
-                                .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                                .padding(.horizontal, 12).padding(.vertical, 5)
-                                .background(.thinMaterial, in: Capsule())
-                                .frame(maxWidth: .infinity).padding(.vertical, 5)
-                        }
-                        HStack(spacing: 8) {
-                            if !selected.isEmpty {
-                                Image(systemName: selected.contains(message.id) ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(selected.contains(message.id) ? .primary : .tertiary)
-                                    .accessibilityHidden(true)
+                        VStack(spacing: 6) {
+                            if let day = dateHeaders[message.id] {
+                                Text(day, format: .dateTime.day().month(.wide).year())
+                                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                                    .padding(.horizontal, 12).padding(.vertical, 5)
+                                    .background(.thinMaterial, in: Capsule())
+                                    .frame(maxWidth: .infinity).padding(.vertical, 5)
                             }
-                            messageRow(message, original: original) { id in
-                                reader.scrollTo(id, anchor: .center)
-                            }
-                            .allowsHitTesting(selected.isEmpty)
-                        }
-                        .overlay {
-                            if !selected.isEmpty {
-                                Button { toggleSelection(message) } label: {
-                                    Color.clear.contentShape(Rectangle())
+                            if let record = changes[message.id], record.removed {
+                                StoredBubble(account: account, record: record) { storedDetail = record }
+                            } else {
+                                HStack(spacing: 8) {
+                                    if !selected.isEmpty {
+                                        Image(systemName: selected.contains(message.id) ? "checkmark.circle.fill" : "circle")
+                                            .foregroundStyle(selected.contains(message.id) ? .primary : .tertiary)
+                                            .accessibilityHidden(true)
+                                    }
+                                    messageRow(message, original: original) { id in
+                                        reader.scrollTo(id, anchor: .center)
+                                    }
+                                    .allowsHitTesting(selected.isEmpty)
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(message.preview)
-                                .accessibilityValue(selected.contains(message.id) ? "Выбрано" : "Не выбрано")
-                                .disabled(message.pending)
-                            }
-                        }
-                        .overlay {
-                            if message.id == linkedMessageID {
-                                RoundedRectangle(cornerRadius: 14).stroke(.secondary, lineWidth: 1)
-                                    .allowsHitTesting(false)
+                                .overlay {
+                                    if !selected.isEmpty {
+                                        Button { toggleSelection(message) } label: {
+                                            Color.clear.contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(message.preview)
+                                        .accessibilityValue(selected.contains(message.id) ? "Выбрано" : "Не выбрано")
+                                        .disabled(message.pending)
+                                    }
+                                }
+                                .overlay {
+                                    if message.id == linkedMessageID {
+                                        RoundedRectangle(cornerRadius: 14).stroke(.secondary, lineWidth: 1)
+                                            .allowsHitTesting(false)
+                                    }
+                                }
                             }
                         }
                         .id(message.id)
                     }
-                    Color.clear.frame(height: 1).id("tail")
                 }
                 .scrollTargetLayout()
                 .padding(.horizontal, 14)
@@ -746,22 +812,49 @@ private struct ConversationView: View {
             .background(ConversationBackdrop())
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(.bottom, for: .alignment)
-            .scrollPosition(id: $topID, anchor: .top)
+            .scrollPosition($position, anchor: .top)
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
             #endif
-            .onScrollGeometryChange(for: Bool.self) { g in
-                g.visibleRect.maxY >= g.contentSize.height - 70
-            } action: { _, close in nearBottom = close }
-            .onScrollGeometryChange(for: Bool.self) { g in
-                g.containerSize.height > 0 && g.visibleRect.minY < 380
-            } action: { _, close in nearStart = close }
-            .task(id: olderCursor(messages)) {
-                guard let cursor = olderCursor(messages) else { return }
-                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-                loadingOlder = true
-                defer { loadingOlder = false }
-                await run { try await account.loadHistory(chat, before: cursor) }
+            .onScrollPhaseChange { _, phase in
+                scrolling = phase == .interacting || phase == .decelerating || phase == .tracking
+            }
+            .onScrollGeometryChange(for: TimelineEdges.self) { g in
+                TimelineEdges(start: g.visibleRect.minY < 380,
+                              end: g.contentSize.height - g.visibleRect.maxY, ready: g.containerSize.height > 0)
+            } action: { _, edges in
+                nearBottom = edges.atBottom
+                nearEnd = edges.nearEnd
+                nearStart = edges.nearStart
+            }
+            .onScrollTargetVisibilityChange(idType: Int64.self, threshold: 0.1) { ids in
+                visibleID = ids.filter { visibleHistory[$0] != nil }.max()
+            }
+            .task(id: ReadTrigger(id: readPosition(live), unread: chat.unread, latest: live.last?.id)) {
+                guard let id = readPosition(live) else { return }
+                do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+                guard readPosition(live) == id, account.currentChatID == chat.id, account.currentTopicID == topic?.id else { return }
+                let remaining = live.filter { $0.id > id && !$0.outgoing && !$0.pending && !$0.failed }.count
+                account.history.markSeen(chat, through: id, remaining: Int64(remaining), topic: topic)
+            }
+            .task(id: ChangeTrigger(revision: account.history.revision, first: live.first?.id, loading: loading)) {
+                guard active, !loading else { return }
+                let since = account.hasOlder ? (live.first?.timestamp ?? 0) : 0
+                changes = account.history.timelineChanges(in: chat.id, since: since, topic: topic?.id)
+            }
+            .task(id: page(live)) {
+                guard let direction = page(live) else { return }
+                do { try await Task.sleep(for: .milliseconds(70)) } catch { return }
+                guard active, account.currentChatID == chat.id, account.currentTopicID == topic?.id else { return }
+                switch direction {
+                case .older(let cursor):
+                    loadingOlder = true
+                    defer { loadingOlder = false }
+                    await run { try await account.loadHistory(chat, before: cursor) }
+                case .newer(let cursor):
+                    pagingFrom = cursor
+                    await run { try await account.loadNewer(chat, after: cursor, owner: chatOwner) }
+                }
             }
             .overlay(alignment: .top) {
                 if loadingOlder {
@@ -769,20 +862,21 @@ private struct ConversationView: View {
                         .background(.regularMaterial, in: Circle()).allowsHitTesting(false)
                 }
             }
-            .onChange(of: messages.count) { _, _ in
+            .onChange(of: live.count) { _, _ in
                 if !selected.isEmpty { selected.formIntersection(visibleHistory.keys) }
             }
             .onChange(of: loading) { _, busy in
                 guard !busy else { return }
                 if let linkedMessageID {
                     reader.scrollTo(linkedMessageID, anchor: .center)
-                } else if nearBottom { reader.scrollTo("tail", anchor: .bottom) }
+                } else if !scrolling && nearBottom { position.scrollTo(edge: .bottom) }
             }
             .onChange(of: messages.last?.id) { previous, last in
-                guard !loadingOlder, !account.awayFromLatest, let last else { return }
-                if previous == nil || loading || (nearBottom && last > (previous ?? 0)) ||
+                if let previous, pagingFrom == previous { pagingFrom = nil; return }
+                guard !scrolling, !loadingOlder, !account.awayFromLatest, let last else { return }
+                if previous == nil || (nearBottom && last > (previous ?? 0)) ||
                     (messages.last?.outgoing == true && messages.last?.pending == true) {
-                    reader.scrollTo("tail", anchor: .bottom)
+                    position.scrollTo(edge: .bottom)
                 }
             }
             .onChange(of: searching) { _, isSearching in
@@ -795,15 +889,20 @@ private struct ConversationView: View {
                 if (!nearBottom || account.awayFromLatest) && !messages.isEmpty {
                     Button("К последним сообщениям", systemImage: "arrow.down") {
                         Task {
+                            jumping = true
+                            defer { jumping = false }
                             if account.awayFromLatest { await run { try await account.loadHistory(chat, before: 0) } }
-                            reader.scrollTo("tail", anchor: .bottom)
+                            guard !account.awayFromLatest else { return }
+                            await Task.yield()
+                            position.scrollTo(edge: .bottom)
                         }
                     }
                     .labelStyle(.iconOnly).buttonStyle(.bordered).buttonBorderShape(.circle)
-                    .padding(12).disabled(loadingOlder)
+                    .padding(12).disabled(jumping)
                 }
             }
         }
+        .clientSheet(item: $storedDetail) { StoredDetail(account: account, record: $0) }
         .clientSheet(item: $media) { MediaViewer(account: account, source: $0) }
         .clientSheet(item: $reactionTarget) { target in
             ReactionPicker(account: account, message: target) { emoji, remove in
@@ -826,11 +925,21 @@ private struct ConversationView: View {
                     Label(source, systemImage: "arrowshape.turn.up.right.fill")
                         .font(.caption.weight(.semibold)).foregroundStyle(Color.arivelnaBlue).lineLimit(1)
                 }
-                if !message.outgoing, let name = account.people[message.senderID]?.name, chat.peerID == 0 {
-                    Button(name) { profile = ProfileTarget(id: message.senderID) }
-                        .font(.caption.weight(.semibold))
-                        .buttonStyle(.plain)
-                        .accessibilityHint("Открывает профиль отправителя")
+                if let id = message.profileID(in: chat) {
+                    let person = account.people[id]
+                    let name = person?.name ?? "Профиль отправителя"
+                    Button { profile = ProfileTarget(id: id) } label: {
+                        HStack(spacing: 7) {
+                            AvatarView(account: account, title: name, photo: person?.avatar, size: 28)
+                            Text(verbatim: name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                            Image(systemName: "chevron.right").font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(Color.arivelnaBlue)
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Открывает профиль отправителя")
                 }
                 if message.reply != nil {
                     if let original, !original.ephemeral {
@@ -912,13 +1021,26 @@ private struct ConversationView: View {
                     }
                     .disabled(usingBotButton)
                 }
+                if let record = changes[message.id], !record.versions.isEmpty || message.edit > 0 {
+                    Button { storedDetail = record } label: {
+                        Label("Изменено", systemImage: "clock.arrow.circlepath")
+                            .font(.caption.weight(.medium)).foregroundStyle(Color.arivelnaBlue)
+                            .padding(.vertical, 3)
+                    }
+                    .buttonStyle(.plain)
+                }
                 Button { reactionTarget = message } label: {
                     HStack(spacing: 5) {
-                        if message.edit > 0 { Text("Изменено") }
+                        if message.edit > 0 && changes[message.id] == nil { Text("Изменено") }
                         Text(message.date, style: .time)
                         if message.pending { Image(systemName: "clock").accessibilityLabel("Отправляется") }
                         else if message.outgoing && !message.failed && !chat.isSaved(by: account.myUserID) {
-                            Image(systemName: "checkmark").foregroundStyle(Color.arivelnaBlue).accessibilityLabel("Отправлено")
+                            let seen = message.id <= (chat.lastReadOutbox ?? 0)
+                            HStack(spacing: -6) {
+                                Image(systemName: "checkmark")
+                                if seen { Image(systemName: "checkmark") }
+                            }
+                            .foregroundStyle(Color.arivelnaBlue).accessibilityLabel(seen ? "Прочитано" : "Отправлено")
                         }
                     }
                     .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
@@ -942,7 +1064,7 @@ private struct ConversationView: View {
                 if let target {
                     Button("Ответить", systemImage: "arrowshape.turn.up.left") { startReply(target) }
                 }
-                if message.senderID > 0, message.senderID != account.myUserID, chat.peerID == 0 {
+                if message.profileID(in: chat) != nil {
                     Button("Профиль отправителя", systemImage: "person.crop.circle") { profile = ProfileTarget(id: message.senderID) }
                 }
                 if message.canOfferEdit {

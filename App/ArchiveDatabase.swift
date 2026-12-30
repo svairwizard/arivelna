@@ -30,6 +30,7 @@ final class ArchiveDatabase {
         try execute("PRAGMA cache_size=-512")
         try execute("PRAGMA secure_delete=ON")
         try execute("""
+            CREATE TABLE IF NOT EXISTS reading (room BLOB PRIMARY KEY, payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS entries (
                 id BLOB PRIMARY KEY, room BLOB NOT NULL, stamp INTEGER NOT NULL,
@@ -37,6 +38,7 @@ final class ArchiveDatabase {
             );
             CREATE INDEX IF NOT EXISTS byTime ON entries(stamp);
             CREATE INDEX IF NOT EXISTS byRoom ON entries(room, stamp);
+            CREATE INDEX IF NOT EXISTS changedByRoom ON entries(room, stamp) WHERE changed=1;
             CREATE INDEX IF NOT EXISTS changedByTime ON entries(stamp) WHERE changed=1;
             CREATE INDEX IF NOT EXISTS mediaByTime ON entries(stamp) WHERE media IS NOT NULL;
             CREATE INDEX IF NOT EXISTS byMedia ON entries(media) WHERE media IS NOT NULL;
