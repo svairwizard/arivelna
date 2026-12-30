@@ -66,6 +66,12 @@ final class TelegramAccount: Identifiable {
     private(set) var activeStories = [Int64: ActiveStories]()
     private(set) var currentChatID: Int64?
     private(set) var currentTopicID: Int64?
+    private var savedTopics = SavedTopicIndex()
+    struct RemovedMessages: Equatable {
+        let chat: Int64
+        let ids: Set<Int64>
+    }
+    private(set) var removal: RemovedMessages?
     private var forumGroups = Set<Int64>()
 
     func hasTopics(_ chat: ChatSummary) -> Bool {
@@ -680,14 +686,18 @@ final class TelegramAccount: Identifiable {
         returnOfflineIfNeeded()
     }
 
-    func checkAttachment(_ media: DisplayMedia, message: Int64, chat: Int64) async throws {
-        guard currentChatID == chat, let summary = chats[chat], !summary.isSecret else {
+    func checkAttachment(_ media: DisplayMedia, message: Int64, chat: Int64,
+                         sharedGroup: Int64? = nil) async throws -> ChatMessage {
+        let context = sharedGroup ?? chat
+        guard currentChatID == context, chat == context || (chat == myUserID && chat > 0),
+              chats[chat]?.isSecret == false || (sharedGroup != nil && chat == myUserID && chat > 0) else {
             throw ClientError.unsupportedMedia
         }
         let raw = try await request(td("getMessage", ["chat_id": chat, "message_id": message]))
-        let fresh = ChatMessage(raw, chat: chats[chat] ?? summary)
+        let fresh = ChatMessage(raw, chat: chats[chat])
         guard fresh.id == message, fresh.chatID == chat, !fresh.ephemeral, !fresh.failed, !fresh.pending,
               fresh.attachment == media, !media.isStory else { throw ClientError.unsupportedMedia }
+        return fresh
     }
 
     func searchLocal(_ query: String, in chat: ChatSummary) -> [ChatMessage] {
@@ -1266,6 +1276,8 @@ final class TelegramAccount: Identifiable {
             if let group = chats[room]?.supergroupID { forumGroups.insert(group) }
         case "updateChatPhoto":
             chats[chat]?.avatar = AvatarPhoto(object.object("photo"))
+        case "updateSavedMessagesTopic":
+            savedTopics.update(object.object("topic"))
         case "updateSupergroup":
             let group = object.object("supergroup")
             if group.bool("is_forum") { forumGroups.insert(group.int("id")) }
@@ -1371,6 +1383,9 @@ final class TelegramAccount: Identifiable {
             invalidatePage(chat)
             let ids = object.ids("message_ids")
             if object.bool("from_cache") { return }
+            if chat == currentChatID || chat == myUserID {
+                removal = RemovedMessages(chat: chat, ids: Set(ids))
+            }
             if chat == currentChatID {
                 historyRequest = nil
                 let deleted = Set(ids)
@@ -1381,6 +1396,8 @@ final class TelegramAccount: Identifiable {
             let story = ActiveStories(object.object("active_stories"))
             if story.order == 0 || story.stories.isEmpty { activeStories.removeValue(forKey: story.id) }
             else { activeStories[story.id] = story }
+        case "updateUserStatus":
+            people[object.int("user_id")]?.updateStatus(object.object("status"))
         case "updateUser":
             rememberUser(object.object("user"))
         case "updateUserFullInfo":
@@ -1454,6 +1471,8 @@ final class TelegramAccount: Identifiable {
             currentChatID = nil
             currentTopicID = nil
             forumGroups = []
+            savedTopics = SavedTopicIndex()
+            removal = nil
             historyRequest = nil
             messages = []
             chats = [:]
@@ -1673,5 +1692,76 @@ extension TelegramAccount {
 extension ChatMessage {
     var canOfferEdit: Bool {
         outgoing && !pending && !failed && !ephemeral && id > 0 && contentType == "messageText" && botKeyboard == nil
+    }
+}
+
+extension TelegramAccount {
+    func profilePhotos(user: Int64, offset: Int) async throws -> TDObject {
+        guard user > 0, offset >= 0 else { throw ClientError.invalidResponse }
+        return try await request(td("getUserProfilePhotos", ["user_id": user, "offset": offset, "limit": 40]))
+    }
+
+    func portrait(_ photo: ProfilePicture) async throws -> CGImage {
+        guard let client else { throw ClientError.unavailable }
+        defer {
+            if self.client == client { post(td("deleteFile", ["file_id": photo.fileID])) }
+        }
+        let raw = try await request(td("downloadFile", [
+            "file_id": photo.fileID, "priority": 12, "offset": 0, "limit": ProfilePicture.maxBytes + 1, "synchronous": true
+        ]), seconds: 30)
+        try Task.checkCancellation()
+        guard self.client == client else { throw ClientError.unavailable }
+        let url = try photo.checkedFile(raw, database: tdDB, media: tdFiles)
+        return try await MediaSafety.photo(url, avatar: false)
+    }
+}
+
+extension TelegramAccount {
+    func groupDetails(_ room: ChatSummary) async throws -> GroupDetails {
+        if let id = room.supergroupID, id > 0 {
+            return try await GroupDetails(request(td("getSupergroupFullInfo", ["supergroup_id": id])))
+        }
+        guard let id = room.basicGroupID, id > 0 else { throw ClientError.invalidResponse }
+        return try await GroupDetails(request(td("getBasicGroupFullInfo", ["basic_group_id": id])))
+    }
+
+    func savedTopic(for group: Int64) async throws -> Int64? {
+        // TDLib sends the actual topic IDs in updates, not in the load response.
+        while savedTopics.topics[group] == nil && !savedTopics.exhausted {
+            try Task.checkCancellation()
+            guard currentChatID == group, isReady else { throw ActionIssue.stale }
+            do {
+                _ = try await request(td("loadSavedMessagesTopics", ["limit": 100]))
+                try await Task.sleep(for: .milliseconds(90))
+            } catch let error as TelegramError where error.code == 404 {
+                savedTopics.exhausted = true
+            }
+        }
+        return savedTopics.topics[group]
+    }
+
+    func sharedPage(_ section: SharedSection, in room: ChatSummary, cursor: Int64,
+                    savedTopic: Int64? = nil) async throws -> SharedPage {
+        try Task.checkCancellation()
+        guard room.isGroup, currentChatID == room.id else { throw ActionIssue.stale }
+        let raw: TDObject
+        let live: ChatSummary
+        if section == .saved {
+            guard let savedTopic, savedTopic == savedTopics.topics[room.id], myUserID > 0 else { throw ActionIssue.stale }
+            raw = try await request(td("getSavedMessagesTopicHistory", [
+                "saved_messages_topic_id": savedTopic, "from_message_id": cursor, "offset": 0, "limit": 80
+            ]))
+            live = chats[myUserID] ?? ChatSummary(td("chat", ["id": myUserID, "type": td("chatTypePrivate", ["user_id": myUserID])]))
+        } else {
+            raw = try await request(section.request(chat: room.id, cursor: cursor))
+            live = chats[room.id] ?? room
+        }
+        try Task.checkCancellation()
+        guard currentChatID == room.id else { throw ActionIssue.stale }
+        let page = try SharedPage(raw, room: live, cursor: cursor, savedFrom: section == .saved ? room.id : nil)
+        if section != .saved, archives(live) {
+            history.ingest(page.items.map(\.message), chat: live)
+        }
+        return page
     }
 }

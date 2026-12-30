@@ -86,6 +86,7 @@ struct LabelEditor: View {
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
+            .screenBackground()
             .navigationTitle("Личная подпись")
             .inlineTitle()
             .toolbar {

@@ -22,6 +22,7 @@ struct TelegramPrivacyScreen: View {
                 NavigationLink("Автоудаление и неактивность") { PrivacyRetentionScreen(account: account) }
             }
         }
+        .screenBackground()
         .navigationTitle("Конфиденциальность")
         .inlineTitle()
     }
@@ -72,6 +73,7 @@ private struct PrivacyRulesScreen: View {
             }
             if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
         }
+        .screenBackground()
         .disabled(saving)
         .navigationTitle(setting.title)
         .inlineTitle()
@@ -156,6 +158,7 @@ private struct PrivacyExceptionsScreen: View {
             }
             if entries.isEmpty { Text("Подходящие контакты и чаты пока не загружены").foregroundStyle(.secondary) }
         }
+        .screenBackground()
         .searchable(text: $search)
         .navigationTitle(title)
         .toolbar {
@@ -209,6 +212,7 @@ private struct PrivacyMessagesScreen: View {
             }
             if let error { Text(error).foregroundStyle(.secondary) }
         }
+        .screenBackground()
         .disabled(saving)
         .navigationTitle("Сообщения и архив")
         .task { await change { readDate = try await account.readDatePrivacy() } }
@@ -275,6 +279,7 @@ private struct PrivacyRetentionScreen: View {
             }
             if let error { Text(error).foregroundStyle(.secondary) }
         }
+        .screenBackground()
         .disabled(saving)
         .navigationTitle("Срок хранения")
         .task {
@@ -330,6 +335,7 @@ private struct PrivacyConnectionsScreen: View {
             else if entries.isEmpty && error == nil { Text("Нет подключений").foregroundStyle(.secondary) }
             if let error { Text(error).foregroundStyle(.secondary) }
         }
+        .screenBackground()
         .navigationTitle(websites ? "Подключённые сайты" : "Устройства")
         .task { await load() }
         .refreshable { await load() }
@@ -393,6 +399,7 @@ private struct BlockedSendersScreen: View {
             else if senders.isEmpty && error == nil { Text("Список пуст").foregroundStyle(.secondary) }
             if let error { Text(error).foregroundStyle(.secondary) }
         }
+        .screenBackground()
         .navigationTitle("Заблокированные")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -414,6 +421,7 @@ private struct BlockedSendersScreen: View {
                         } label: { Text(verbatim: user.name) }
                     }
                 }
+                .screenBackground()
                 .navigationTitle("Заблокировать контакт")
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Отмена") { adding = false } } }
                 .task { try? await account.loadContacts() }
@@ -503,6 +511,7 @@ private struct TelegramPasswordScreen: View {
             } else if error == nil { ProgressView() }
             if let error { Text(error).foregroundStyle(.secondary) }
         }
+        .screenBackground()
         .disabled(saving)
         .navigationTitle("Двухэтапная аутентификация")
         .task { await update { try await account.passwordState() } }
@@ -548,6 +557,7 @@ private struct LoginPasskeysScreen: View {
             else if passkeys.isEmpty && error == nil { Text("Ключей доступа пока нет").foregroundStyle(.secondary) }
             if let error { Text(error).foregroundStyle(.secondary) }
         }
+        .screenBackground()
         .navigationTitle("Ключи доступа")
         .task { await load() }
         .refreshable { await load() }

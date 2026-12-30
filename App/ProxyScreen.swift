@@ -62,6 +62,7 @@ struct ProxyScreen: View {
                     Label(error, systemImage: "exclamationmark.circle").font(.footnote).foregroundStyle(.secondary)
                 }
             }
+            .screenBackground()
             .autocorrectionDisabled()
             .literalInput()
             .navigationTitle("Подключение")

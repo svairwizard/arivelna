@@ -219,6 +219,7 @@ private struct MacWorkspace: View {
                     }
                 }
             }
+            .screenBackground()
             .listStyle(.sidebar)
             .foregroundStyle(scheme == .dark ? Color.white : Color.black)
             .safeAreaInset(edge: .bottom) {
@@ -227,7 +228,7 @@ private struct MacWorkspace: View {
                     Spacer()
                     Button("Личная подпись", systemImage: "pencil") { naming = hub.selected }
                         .labelStyle(.iconOnly).disabled(hub.selected == nil)
-                }.buttonStyle(.borderless).padding(14).background(.bar)
+                }.buttonStyle(.borderless).padding(14).background { ChatBarBackground() }
             }
             .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 300)
         } detail: {

@@ -141,8 +141,10 @@ struct MediaViewer: View {
     let account: TelegramAccount
     let source: MediaSource
     var pushed = false
+    var sharedGroup: Int64? = nil
     @State var sound = VideoSound()
     @State private var hasAudio = false
+    @State private var verifiedMessage: ChatMessage?
     @State private var caption = ""
     @State private var image: CGImage?
     @State private var player: AVPlayer?
@@ -162,6 +164,9 @@ struct MediaViewer: View {
         if case .stored = source { return true }
         guard account.isReady else { return false }
         if case .message(let chat, let id, let media) = source {
+            if let sharedGroup {
+                return account.currentChatID == sharedGroup && (chat == sharedGroup || chat == account.myUserID)
+            }
             return account.currentChatID == chat && account.messages.contains {
                 $0.id == id && $0.chatID == chat && !$0.ephemeral && $0.attachment == media
             }
@@ -261,7 +266,9 @@ struct MediaViewer: View {
     private func keep(_ attachment: CleanAttachment) async {
         guard case .message(let chatID, let id, let media) = source,
               account.archiveSettings.keepMedia != false, let chat = account.chats[chatID], account.archives(chat),
-              let message = account.messages.first(where: { $0.chatID == chatID && $0.id == id && $0.attachment == media })
+              let message = sharedGroup == chatID ? verifiedMessage : account.messages.first(where: {
+                  $0.chatID == chatID && $0.id == id && $0.attachment == media
+              }), message.chatID == chatID, message.id == id, message.attachment == media
         else { return }
         await account.history.saveAttachment(attachment, message: message, chat: chat)
     }
@@ -301,13 +308,18 @@ struct MediaViewer: View {
                 media = file
             case .message(let chat, let id, let file):
                 guard !file.isStory, valid else { throw ClientError.unsupportedMedia }
-                try await account.checkAttachment(file, message: id, chat: chat)
+                _ = try await account.checkAttachment(file, message: id, chat: chat, sharedGroup: sharedGroup)
                 media = file
             }
             try Task.checkCancellation()
             guard valid, visible else { return }
             defer { account.releaseMedia(media) }
             let file = try await account.downloadMedia(media)
+            if let sharedGroup, case .message(let chat, let id, _) = source {
+                verifiedMessage = try await account.checkAttachment(media, message: id, chat: chat, sharedGroup: sharedGroup)
+                try Task.checkCancellation()
+                guard valid, visible else { return }
+            }
             switch media.kind {
             case .photo:
                 let bitmap = try await MediaSafety.photo(file, avatar: false)

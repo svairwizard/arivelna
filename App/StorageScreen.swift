@@ -97,6 +97,7 @@ struct StorageScreen: View {
                 Text("Расход измеряется для всего приложения в момент обновления. Указанный размер кэша относится к миниатюрам этого аккаунта. При нехватке памяти \(ClientPlatform.system) может очистить кэш раньше.")
             }
         }
+        .screenBackground()
         .tint(.primary)
         .navigationTitle("Память и данные")
         .inlineTitle()

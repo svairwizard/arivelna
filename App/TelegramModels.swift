@@ -7,6 +7,7 @@ struct TelegramUser: Identifiable, Equatable {
     let lastName: String
     let editableUsername: String
     let avatar: AvatarPhoto?
+    let portrait: ProfilePicture?
     let usernames: [String]
     var username: String? { usernames.first }
     let phone: String?
@@ -15,11 +16,12 @@ struct TelegramUser: Identifiable, Equatable {
     let isMutualContact: Bool
     let isPremium: Bool
     let verification: String?
-    let status: String
+    private(set) var status = ""
 
     init(_ raw: TDObject) {
         id = raw.int("id")
         avatar = AvatarPhoto(raw.object("profile_photo"))
+        portrait = ProfilePicture(current: raw.object("profile_photo"))
         firstName = TextSafety.clean(raw.string("first_name"))
         lastName = TextSafety.clean(raw.string("last_name"))
         editableUsername = TextSafety.clean(raw.object("usernames").string("editable_username"))
@@ -38,7 +40,10 @@ struct TelegramUser: Identifiable, Equatable {
         else if flags.bool("is_fake") { verification = "Помечен Telegram как поддельный" }
         else if flags.bool("is_verified") { verification = "Подтверждён Telegram" }
         else { verification = nil }
-        let online = raw.object("status")
+        updateStatus(raw.object("status"))
+    }
+
+    mutating func updateStatus(_ online: TDObject) {
         switch online.type {
         case "userStatusOnline": status = "В сети"
         case "userStatusRecently": status = "Был недавно"
@@ -579,7 +584,7 @@ struct AvatarPhoto: Hashable, Codable {
     }
 }
 
-private enum MediaDirectory: String {
+enum MediaDirectory: String {
     case stories, photos, videos, thumbnails
     case avatars = "profile_photos"
 

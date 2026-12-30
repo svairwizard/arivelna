@@ -153,6 +153,7 @@ struct ChatListScreen: View {
             .listSectionSeparator(.hidden)
             #endif
         }
+        .screenBackground()
         .listStyle(.plain)
         .modifier(RemovalPrompt(account: account, flow: removal))
         #if os(macOS)
@@ -166,7 +167,7 @@ struct ChatListScreen: View {
                     .keyboardShortcut("n")
             }
             .padding(12).buttonStyle(.borderless).labelStyle(.iconOnly)
-            .background(.bar)
+            .background { ChatBarBackground() }
         }
         #else
         .searchable(text: $query, prompt: account.preferences.globalSearch ? "Поиск в Telegram" : "Поиск в моих чатах")
@@ -465,6 +466,11 @@ struct ChatScreen: View {
     let initialChat: ChatSummary
     var linkedMessageID: Int64? = nil
     var onRemoved: (() -> Void)? = nil
+    private struct Destination: Hashable {
+        let topic: Int64?
+        let anchor: UUID?
+    }
+    @State private var highlight: (id: Int64, token: UUID)?
     @State private var topic: ForumTopic?
     @State private var picker = false
 
@@ -480,8 +486,13 @@ struct ChatScreen: View {
 
     private func liveConversation(_ chat: ChatSummary) -> some View {
         ConversationView(account: account, initialChat: initialChat,
-                         linkedMessageID: topic == nil ? linkedMessageID : nil, onRemoved: onRemoved, topic: topic)
-            .id(topic?.id)
+                         linkedMessageID: topic == nil ? highlight?.id ?? linkedMessageID : nil,
+                         onRemoved: onRemoved, topic: topic) { id in
+                topic = nil
+                highlight = (id, UUID())
+            }
+            .id(Destination(topic: topic?.id, anchor: highlight?.token))
+            .onChange(of: topic?.id) { _, id in if id != nil { highlight = nil } }
             .safeAreaInset(edge: .top, spacing: 0) {
                 if account.hasTopics(chat) || topic != nil {
                     HStack {
@@ -501,7 +512,7 @@ struct ChatScreen: View {
                         }
                     }
                     .padding(.horizontal, 16).padding(.vertical, 9)
-                    .background(.bar)
+                    .background { ChatBarBackground() }
                     .overlay(alignment: .bottom) { Divider() }
                 }
             }
@@ -516,6 +527,8 @@ private struct ConversationView: View {
     var linkedMessageID: Int64? = nil
     var onRemoved: (() -> Void)? = nil
     let topic: ForumTopic?
+    let showMessage: (Int64) -> Void
+    @State private var groupInfo = false
     @State private var chatOwner = UUID()
     @State private var removal = RemovalFlow()
     @State private var selected = Set<Int64>()
@@ -577,8 +590,8 @@ private struct ConversationView: View {
             if !selected.isEmpty { selectionBar }
             else if topic?.closed == true {
                 Label("Тема закрыта", systemImage: "lock.fill").foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity).padding().background(.bar)
-            } else if !chat.isChannel { composer.background(.bar) }
+                    .frame(maxWidth: .infinity).padding().background { ChatBarBackground() }
+            } else if !chat.isChannel { composer.background { ChatBarBackground() } }
         }
         .modifier(RemovalPrompt(account: account, flow: removal, done: { target in
             selected = []
@@ -604,7 +617,9 @@ private struct ConversationView: View {
                             ChatAvatar(account: account, chat: chat, size: 32)
                             VStack(spacing: 2) {
                                 Text(chat.title).font(.headline).lineLimit(1)
-                                if let mutuality = account.people[chat.peerID]?.mutuality {
+                                if let status = account.people[chat.peerID]?.status, !status.isEmpty {
+                                    Text(status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                } else if let mutuality = account.people[chat.peerID]?.mutuality {
                                     Text(mutuality).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                 }
                             }
@@ -613,6 +628,19 @@ private struct ConversationView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityHint("Открывает профиль собеседника")
+                }
+            } else if chat.isGroup {
+                ToolbarItem(placement: .principal) {
+                    Button { groupInfo = true } label: {
+                        HStack(spacing: 8) {
+                            ChatAvatar(account: account, chat: chat, size: 32)
+                            Text(chat.title).font(.headline).lineLimit(1)
+                            Image(systemName: "chevron.right").font(.caption2.bold()).foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Информация, вложения и ссылки")
                 }
             } else {
                 ToolbarItem(placement: .principal) {
@@ -666,6 +694,12 @@ private struct ConversationView: View {
         .alert("Ответ бота", isPresented: isPresent($botResponse)) {
             Button("ОК", role: .cancel) {}
         } message: { Text(verbatim: botResponse ?? "") }
+        .clientSheet(isPresented: $groupInfo) {
+            GroupInfoScreen(account: account, chat: chat) { id in
+                groupInfo = false
+                showMessage(id)
+            }
+        }
         .clientSheet(item: $profile) { target in
             InterlocutorProfileScreen(account: account, userID: target.id) { channel in
                 profile = nil
@@ -675,6 +709,7 @@ private struct ConversationView: View {
         .navigationDestination(item: $profileChannel) { ChatScreen(account: account, initialChat: $0) }
         .telegramNavigation(account: account) {
             profile = nil
+            groupInfo = false
             media = nil
             stories = nil
             history = false
@@ -686,6 +721,9 @@ private struct ConversationView: View {
     }
 
     @ViewBuilder private var chatActions: some View {
+        if chat.isGroup {
+            Button("Вложения и ссылки", systemImage: "photo.on.rectangle") { groupInfo = true }
+        }
         ChatMenuActions(account: account, chat: chat, removal: removal, error: $error)
         Divider()
         Button("Истории чата", systemImage: "circle.dashed") {
@@ -715,7 +753,7 @@ private struct ConversationView: View {
                 removal.prepare(account, chat: chat, target: .messages(selected.sorted()))
             }.labelStyle(.iconOnly).disabled(removal.busy)
         }
-        .padding(.horizontal, 18).frame(height: 52).background(.bar)
+        .padding(.horizontal, 18).frame(height: 52).background { ChatBarBackground() }
     }
 
     private func toggleSelection(_ message: ChatMessage) {
@@ -737,7 +775,7 @@ private struct ConversationView: View {
 
     private func readPosition(_ live: [ChatMessage]) -> Int64? {
         guard !loading, !account.awayFromLatest, hub.foreground, hub.selectedID == account.id,
-              !scrolling, profile == nil, !history, !searching, media == nil, storedDetail == nil, selected.isEmpty,
+              !scrolling, !groupInfo, profile == nil, !history, !searching, media == nil, storedDetail == nil, selected.isEmpty,
               let id = visibleID, let last = live.last, id <= last.id else { return nil }
         guard !last.pending, !last.failed else { return nil }
         if topic == nil, let latest = chat.lastID, latest > last.id { return nil }
@@ -1203,7 +1241,7 @@ private struct ConversationView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(.bar)
+        .background { ChatBarBackground() }
     }
 
     private var composerIdentity: some View {
@@ -1303,6 +1341,7 @@ private struct LocalChatSearchScreen: View {
                     }
                 }
             }
+            .screenBackground()
             .navigationTitle("Поиск в чате")
             .inlineTitle()
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }

@@ -643,7 +643,11 @@ extension LocalHistory {
         _ = revision
         func summary(_ row: HistoryRecord) -> ChatSummary {
             let message = row.message
-            var chat = ChatSummary(td("chat", ["id": message.chatID, "title": row.chatTitle]))
+            // Private TDLib chat IDs equal the peer's ID. This also covers old
+            // archives containing only outgoing messages from the account owner.
+            var fields: TDObject = ["id": message.chatID, "title": row.chatTitle]
+            if message.chatID > 0 { fields["type"] = td("chatTypePrivate", ["user_id": message.chatID]) }
+            var chat = ChatSummary(td("chat", fields))
             chat.localOnly = true
             chat.lastDate = message.timestamp
             chat.lastID = message.id

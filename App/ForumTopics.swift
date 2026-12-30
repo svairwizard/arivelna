@@ -125,6 +125,7 @@ struct TopicPicker: View {
                     Text("Темы не найдены").foregroundStyle(.secondary)
                 }
             }
+            .screenBackground()
             .navigationTitle("Темы")
             .inlineTitle()
             .searchable(text: $query, prompt: "Поиск по темам")

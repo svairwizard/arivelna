@@ -84,6 +84,7 @@ struct HistoryScreen: View {
                     Text("Не удалось обновить локальный архив.").font(.footnote).foregroundStyle(.secondary)
                 }
             }
+            .screenBackground()
             .navigationTitle("Локальная история")
             .inlineTitle()
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
@@ -134,6 +135,7 @@ struct HistoryRecordScreen: View {
                 }
             }
         }
+        .screenBackground()
         .navigationTitle(record.chatTitle)
         .inlineTitle()
         .clientSheet(isPresented: $showMedia) { MediaViewer(account: account, source: .stored(record)) }
@@ -164,6 +166,7 @@ struct CopyScreen: View {
                 }
                 if chats.isEmpty { Text("Подходящих чатов нет").foregroundStyle(.secondary) }
             }
+            .screenBackground()
             .searchable(text: $search, prompt: "Чат получателя")
             .disabled(sending)
             .navigationTitle("Отправить копию")
@@ -226,6 +229,8 @@ struct SavedConversation: View {
     @State private var window = HistoryWindow()
     @State private var detail: HistoryRecord?
     @State private var archive = false
+    @State private var profile = false
+    @State private var channel: ChatSummary?
 
     var body: some View {
         ScrollView {
@@ -246,13 +251,37 @@ struct SavedConversation: View {
         .background(ConversationBackdrop())
         .safeAreaInset(edge: .bottom) {
             Label("Локальная копия · Только чтение", systemImage: "internaldrive")
-                .font(.callout).frame(maxWidth: .infinity).padding().background(.bar)
+                .font(.callout).frame(maxWidth: .infinity).padding().background { ChatBarBackground() }
         }
         .navigationTitle(chat.title)
         .inlineTitle()
         .toolbar {
-            Button("Локальная история", systemImage: "clock.arrow.circlepath") { archive = true }
+            if chat.peerID > 0 && !chat.isSaved(by: account.myUserID) {
+                ToolbarItem(placement: .principal) {
+                    Button { profile = true } label: {
+                        HStack(spacing: 8) {
+                            AvatarView(account: account, title: chat.title, photo: account.people[chat.peerID]?.avatar, size: 32)
+                            Text(verbatim: account.people[chat.peerID]?.name ?? chat.title).font(.headline).lineLimit(1)
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Открывает профиль собеседника")
+                }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button("Локальная история", systemImage: "clock.arrow.circlepath") { archive = true }
+            }
         }
+        .clientSheet(isPresented: $profile) {
+            InterlocutorProfileScreen(account: account, userID: chat.peerID, fallbackName: chat.title) { target in
+                profile = false
+                channel = target
+            }
+        }
+        .navigationDestination(item: $channel) { ChatScreen(account: account, initialChat: $0) }
+        .telegramNavigation(account: account) { profile = false; archive = false; detail = nil }
         .onChange(of: account.history.revision, initial: true) { _, _ in
             window.reload(account.history, chatID: chat.id, changesOnly: false)
         }

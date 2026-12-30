@@ -196,6 +196,7 @@ private struct AccountSwitcher: View {
                         }
                     }
                 }
+                .screenBackground()
                 .navigationTitle("Аккаунты")
                 .inlineTitle()
                 .searchable(text: $filter, prompt: "Подпись, имя, @username или номер")
@@ -247,6 +248,7 @@ struct APISetupScreen: View {
                 if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
             }
         }
+        .screenBackground()
     }
 }
 
@@ -287,6 +289,7 @@ struct DeviceProfileSheet: View {
                 }
                 if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
             }
+            .screenBackground()
             .literalInput()
             .autocorrectionDisabled()
             .navigationTitle(title)
@@ -397,6 +400,7 @@ struct LoginScreen: View {
                 .disabled(busy || !account.transportReady)
             }
         }
+        .screenBackground()
         .clientSheet(isPresented: $showArchive) { HistoryScreen(account: account) }
         .onChange(of: account.authorization) { _, _ in input = ""; error = nil }
     }
@@ -506,6 +510,7 @@ struct SettingsScreen: View {
                 }
                 if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
             }
+            .screenBackground()
             .navigationTitle("Настройки")
             .inlineTitle()
             .toolbar {

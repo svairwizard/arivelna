@@ -318,6 +318,7 @@ struct ChatSettingsScreen: View {
                 Text("Закрепить чат можно в его контекстном меню. Порядок и настройки действуют для этого аккаунта на этом \(ClientPlatform.device).")
             }
         }
+        .screenBackground()
         .tint(Color.accentColor)
         .navigationTitle("Чаты и оформление")
         .inlineTitle()
@@ -366,6 +367,7 @@ struct EditProfileScreen: View {
                 }
                 if let error { Text(error).font(.footnote) }
             }
+            .screenBackground()
             .autocorrectionDisabled()
             .disabled(busy)
             .navigationTitle("Изменить профиль")
@@ -427,6 +429,7 @@ struct EditMessageScreen: View {
                 } footer: { Text("Изменения будут отправлены обычным текстом без исходного форматирования.") }
                 if let error { Text(error).font(.footnote) }
             }
+            .screenBackground()
             .disabled(saving)
             .navigationTitle("Изменить сообщение").inlineTitle()
             .toolbar {

@@ -7,6 +7,7 @@ struct ProfileDetails {
     let gifts: Int64
     let groupsInCommon: Int64
     let rating: Int64
+    let photos: [ProfilePicture]
     let primaryAudio: ProfileAudio?
     let usesUnofficialApp: Bool
     let restrictsVoiceNotes: Bool
@@ -21,6 +22,7 @@ struct ProfileDetails {
         gifts = raw.int("gift_count")
         groupsInCommon = raw.int("group_in_common_count")
         rating = raw.object("rating").int("level")
+        photos = ["personal_photo", "photo", "public_photo"].compactMap { ProfilePicture(raw.object($0)) }
         primaryAudio = ProfileAudio(raw.object("first_profile_audio"))
         usesUnofficialApp = raw.bool("uses_unofficial_app")
         restrictsVoiceNotes = raw.bool("has_restricted_voice_and_video_note_messages")

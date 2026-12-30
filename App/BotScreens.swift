@@ -75,6 +75,7 @@ struct BotPanelScreen: View {
                     }
                 }
             }
+            .screenBackground()
             .navigationTitle(panel == .commands ? "Команды бота" : "Кнопки бота")
             .inlineTitle()
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }

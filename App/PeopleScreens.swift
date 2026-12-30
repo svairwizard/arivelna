@@ -62,6 +62,7 @@ struct ContactsScreen: View {
                 }
             }
         }
+        .screenBackground()
         #if os(iOS)
         .listStyle(.insetGrouped)
         #endif
@@ -167,6 +168,7 @@ struct MyProfileScreen: View {
                 }
             }
         }
+        .screenBackground()
         .navigationTitle("Мой профиль")
         .toolbar {
             ToolbarItem(placement: .navigation) {
@@ -199,6 +201,7 @@ struct InterlocutorProfileScreen: View {
     @Environment(\.dismiss) private var dismiss
     let account: TelegramAccount
     let userID: Int64
+    var fallbackName: String? = nil
     let openChannel: (ChatSummary) -> Void
     @State private var details: ProfileDetails?
     @State private var channel: ChatSummary?
@@ -209,6 +212,8 @@ struct InterlocutorProfileScreen: View {
     @State private var loadingGift = false
     @State private var loadingMusic = false
     @State private var profileError: String?
+    @State private var gallery = false
+    @State private var stars = false
     @State private var giftError: String?
     @State private var stories: ActiveStories?
     @State private var loadingStories = false
@@ -222,8 +227,34 @@ struct InterlocutorProfileScreen: View {
                 if let user {
                     Section {
                         VStack(spacing: 8) {
-                            AvatarView(account: account, title: user.name, photo: user.avatar, size: 72)
-                            Text(verbatim: user.name).font(.title2.weight(.semibold))
+                            Button { gallery = true } label: {
+                                AvatarView(account: account, title: user.name, photo: user.avatar, size: 86)
+                                    .overlay(alignment: .bottomTrailing) {
+                                        Image(systemName: "photo.stack.fill").font(.caption.bold()).foregroundStyle(.white)
+                                            .padding(6).background(Color.arivelnaBlue, in: Circle())
+                                    }
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain).accessibilityLabel("Все фото профиля")
+                            HStack(spacing: 7) {
+                                Text(verbatim: user.name).font(.title2.weight(.semibold))
+                                if let level = details?.rating, level != 0 {
+                                    Button { stars = true } label: {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "star.fill").foregroundStyle(.orange)
+                                            Text(level.formatted())
+                                        }
+                                        .font(.caption.bold()).fixedSize()
+                                        .padding(.horizontal, 7).padding(.vertical, 4)
+                                        .background(.orange.opacity(0.13), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain).accessibilityLabel("Уровень Telegram Stars · \(level)")
+                                }
+                            }
+                            if !user.status.isEmpty {
+                                Text(verbatim: user.status).font(.subheadline)
+                                    .foregroundStyle(user.status == "В сети" ? Color.arivelnaBlue : .secondary)
+                            }
                             ForEach(user.usernames, id: \.self) { TelegramLinkText("@\($0)").foregroundStyle(.secondary) }
                         }
                         .frame(maxWidth: .infinity)
@@ -248,18 +279,11 @@ struct InterlocutorProfileScreen: View {
                         if let phone = user.phone { LabeledContent("Номер телефона", value: phone).textSelection(.enabled) }
                         if let mutuality = user.mutuality { LabeledContent("Контакт", value: mutuality) }
                         if let verification = user.verification { Text(verification) }
-                        if !user.status.isEmpty { LabeledContent("Активность", value: user.status) }
                         if user.isBot { Label("Бот", systemImage: "gearshape") }
                         if user.isPremium { Label("Telegram Premium", systemImage: "star") }
                         if let detail = details {
                             if let birthday = detail.birthdayLabel { LabeledContent("День рождения", value: birthday) }
                             if detail.groupsInCommon > 0 { LabeledContent("Общие группы", value: detail.groupsInCommon.formatted()) }
-                            if detail.rating != 0 {
-                                DisclosureGroup("Уровень Telegram Stars · \(detail.rating)") {
-                                    Text("Зависит от операций со звёздами. Подарки и платные сообщения повышают уровень, возвраты могут его снизить. Уровень не гарантирует надёжность человека.")
-                                        .font(.footnote).foregroundStyle(.secondary)
-                                }
-                            }
                             if detail.restrictsVoiceNotes { Text("Приём голосовых ограничен") }
                             if detail.usesUnofficialApp { Text("Telegram отмечает использование стороннего клиента") }
                         }
@@ -328,10 +352,24 @@ struct InterlocutorProfileScreen: View {
                         if let giftError { Text(giftError).foregroundStyle(.secondary) }
                     }
                 }
+                if user == nil, let fallbackName {
+                    Text(verbatim: fallbackName).font(.headline)
+                    LabeledContent("Telegram ID", value: String(userID)).textSelection(.enabled)
+                }
                 if let profileError { Text(profileError).foregroundStyle(.secondary) }
                 else if details == nil { ProgressView().frame(maxWidth: .infinity) }
             }
+            .screenBackground()
             .navigationTitle("Профиль")
+            .clientSheet(isPresented: $gallery) {
+                ProfileGallery(account: account, userID: userID,
+                               extra: (details?.photos ?? []) + [user?.portrait].compactMap { $0 })
+            }
+            .alert("Уровень Telegram Stars", isPresented: $stars) {
+                Button("Понятно") {}
+            } message: {
+                Text("Покупки подарков и платные сообщения повышают уровень, возвраты могут его снизить. Уровень не гарантирует надёжность человека.")
+            }
             .inlineTitle()
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } } }
             .clientSheet(item: $stories) { StoryViewer(account: account, source: $0) }
@@ -427,6 +465,7 @@ private struct GiftDetailsScreen: View {
                 }
             }
         }
+        .screenBackground()
         .navigationTitle(gift.title)
         .inlineTitle()
     }

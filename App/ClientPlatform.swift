@@ -91,16 +91,41 @@ enum PrivateClipboard {
     }
 }
 
+private struct ScreenBackground: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content
+            .scrollContentBackground(scheme == .dark ? .hidden : .automatic)
+            .background((scheme == .dark ? Color.black : Color.clear).ignoresSafeArea())
+    }
+}
+
+extension View {
+    func screenBackground() -> some View { modifier(ScreenBackground()) }
+}
+
+struct ChatBarBackground: View {
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        if scheme == .dark { Color.black.ignoresSafeArea() }
+        else { Rectangle().fill(.bar) }
+    }
+}
+
 struct ConversationBackdrop: View {
     @Environment(\.colorScheme) private var scheme
     var body: some View {
-        let dark = scheme == .dark
-        LinearGradient(colors: dark ? [Color(red: 0.075, green: 0.11, blue: 0.16),
-                                      Color(red: 0.095, green: 0.15, blue: 0.20)] :
-                                      [Color(red: 0.87, green: 0.93, blue: 0.97),
-                                       Color(red: 0.83, green: 0.92, blue: 0.88)],
-                       startPoint: .topLeading, endPoint: .bottomTrailing)
-            .allowsHitTesting(false)
+        Group {
+            if scheme == .dark {
+                Color.black.ignoresSafeArea()
+            } else {
+                LinearGradient(colors: [Color(red: 0.87, green: 0.93, blue: 0.97),
+                                        Color(red: 0.83, green: 0.92, blue: 0.88)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 
@@ -110,7 +135,7 @@ struct MessageBubble: View {
     var body: some View {
         let dark = scheme == .dark
         let sent = dark ? Color(red: 0.15, green: 0.31, blue: 0.44) : Color(red: 0.87, green: 0.97, blue: 0.81)
-        let received = dark ? Color(red: 0.135, green: 0.19, blue: 0.25) : .white
+        let received = dark ? Color(white: 0.115) : .white
         UnevenRoundedRectangle(topLeadingRadius: 17, bottomLeadingRadius: outgoing ? 17 : 5,
                                bottomTrailingRadius: outgoing ? 5 : 17, topTrailingRadius: 17)
             .fill(outgoing ? sent : received)
